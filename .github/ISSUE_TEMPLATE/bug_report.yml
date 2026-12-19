@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a crash, incorrect rendering, or wrong availability result
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. **Remove real hostnames, usernames, IP
+        addresses, mount paths and SSH configuration before submitting.** Use
+        `alpha`, `gpu-a`, `/data`, `192.0.2.10` and similar placeholders.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `remote-state --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Client OS
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: view
+    attributes:
+      label: View
+      options: [all, gpu, data, free, json, watch, other]
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The exact invocation, with host aliases replaced.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Paste output, logs, or a screenshot. `--debug` adds SSH diagnostics.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Remote environment
+      description: GPU model/driver, `nvidia-smi` or `tegrastats`, filesystem types, whether `timeout` exists. No hostnames.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed hostnames, usernames, IPs and internal paths.
+          required: true
+        - label: I searched existing issues.
+          required: true

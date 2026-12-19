@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a view, metric, keybinding, or output format
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This tool is deliberately read-only and lightweight. Features that
+        require a remote agent, a private host list, a database, or write
+        access to a host are out of scope. Describe the decision the feature
+        helps you make.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to decide or do, and what is awkward today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should the tool show or do? Include rough output if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other tools, flags, or workflows you tried.
+    validations:
+      required: false
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: The feature works with ssh_config as the only host source.
+          required: false
+        - label: The feature is read-only on remote hosts.
+          required: false
