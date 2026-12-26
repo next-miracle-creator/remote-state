@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "system"]
 repository = "https://github.com/next-miracle-creator/remote-state"
 
 [dependencies]
-ratatui = "0.29"
+ratatui = "0.30"
 crossterm = "0.28"
 serde_json = "1"
 unicode-width = "0.2"
