@@ -42,6 +42,5 @@ jobs:
         with:
           bin: remote-state
           target: ${{ matrix.target }}
-          archive: tar.gz
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
