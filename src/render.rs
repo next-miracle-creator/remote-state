@@ -12,7 +12,7 @@ use crate::magpie::{MagpieProbe, MagpieSettings, MagpieState, ProviderCheck};
 use crate::model::{
     dedup_fs, fit, fit_groups, gpu_fits, gpu_free_mib, group_ready, headroom, host_visible,
     human_kb, mib_g, need_label, pad, pct_of, role_agg, short_model, size_mib, sorted_gpus,
-    total_plan, Fs, Gpu, Headroom, Host, Need, Role, Roles, TotalPlan,
+    total_plan, DomainState, Fs, Gpu, Headroom, Host, Need, ProbeWarning, Role, Roles, TotalPlan,
 };
 use crate::net::NetChannel;
 use crate::proxy::{
@@ -35,6 +35,10 @@ pub enum Tone {
     /// Structural chrome: column headers, rules and host gutters. Cyan keeps it
     /// distinct from the green/yellow/red status palette.
     Accent,
+    /// Focused navigation chrome (the active tab): cyan text on the terminal's
+    /// reversed video. Reverse video stays legible in both dark and light
+    /// themes without hard-coding a background colour.
+    Focus,
     Green,
     Yellow,
     Red,
@@ -48,10 +52,16 @@ pub struct Seg {
 
 impl Seg {
     pub fn new(text: impl Into<String>, tone: Tone) -> Seg {
-        Seg {
-            text: text.into(),
-            tone,
-        }
+        let text = text.into();
+        // A StyledLine maps to exactly one terminal row. Backend messages are
+        // allowed to contain newlines/tabs, so normalize them here instead of
+        // letting one line silently become several or break column widths.
+        let text = if text.chars().any(|c| matches!(c, '\n' | '\r' | '\t')) {
+            text.replace('\t', "    ").replace(['\n', '\r'], " ")
+        } else {
+            text
+        };
+        Seg { text, tone }
     }
     pub fn plain(text: impl Into<String>) -> Seg {
         Seg::new(text, Tone::Plain)
@@ -69,8 +79,8 @@ pub struct StyledLine {
     pub highlight: bool,
     /// Set on offline-host lines, which the clipboard copy leaves out.
     pub offline: bool,
-    /// Alias of the host whose heading this line is, used to highlight the
-    /// host selected in the `all`/`gpu` watch lists.
+    /// Alias of the host whose heading this line is, so the TUI can mark and
+    /// scroll to the selected host without parsing styled text.
     pub host_marker: Option<String>,
 }
 
@@ -100,6 +110,7 @@ pub fn tone_color(t: Tone) -> Option<&'static str> {
         Tone::Dim => Some("\x1b[90m"),
         Tone::Faint => Some("\x1b[2m"),
         Tone::Accent => Some("\x1b[36m"),
+        Tone::Focus => Some("\x1b[7m\x1b[36m"),
         Tone::Green => Some("\x1b[32m"),
         Tone::Yellow => Some("\x1b[33m"),
         Tone::Red => Some("\x1b[31m"),
@@ -182,7 +193,8 @@ fn proxy_tone(h: Health) -> Tone {
         Health::Ok => Tone::Green,
         Health::Fail => Tone::Red,
         Health::Warn => Tone::Yellow,
-        Health::Unchecked | Health::Stopped | Health::Missing => Tone::Dim,
+        Health::Unchecked | Health::Missing => Tone::Dim,
+        Health::Stopped => Tone::Yellow,
     }
 }
 
@@ -204,9 +216,12 @@ fn host_heading(
     total_mib: i64,
 ) -> Vec<StyledLine> {
     let mut title = StyledLine::new();
-    // Availability annotations are appended after the identity line when they
-    // fit and wrapped onto an indented line when they do not.
-    let mut ann: Vec<Seg> = Vec::new();
+    // Two tiers: the first line answers "which host has room for me?"; the
+    // second carries the peripheral facts that explain that answer. Keeping
+    // them separate prevents a wrapped annotation stream from burying the
+    // primary number on a busy host.
+    let mut primary: Vec<Seg> = Vec::new();
+    let mut meta: Vec<Seg> = Vec::new();
     // A short coloured gutter makes each host block easy to find while
     // scrolling; it occupies the same two columns as the card indent.
     title.push(Seg::new("▌ ", Tone::Accent));
@@ -214,7 +229,8 @@ fn host_heading(
     title.host_marker = Some(h.alias.clone());
 
     if h.gpus.is_empty() {
-        title.push(Seg::new("  no NVIDIA GPU", Tone::Dim));
+        let (note, tone) = gpu_empty_note(h);
+        title.push(Seg::new(format!("  {note}"), tone));
     } else if h.gpus.iter().any(|g| g.shared) {
         let n = h.gpus.len();
         title.push(Seg::new(
@@ -232,7 +248,7 @@ fn host_heading(
         let free_cards = h
             .gpus
             .iter()
-            .filter(|g| headroom(g) == Headroom::Idle && !nearly_full(g))
+            .filter(|g| headroom(g) == Headroom::Idle)
             .count();
         let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
         // The availability answer sits immediately after the alias, before
@@ -271,7 +287,7 @@ fn host_heading(
                 format!("{model} ")
             };
             if enough >= need.cards && ready >= need.cards {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(" · FIT {}", need_with_model(&need, model)),
                     Tone::Green,
                 ));
@@ -281,12 +297,12 @@ fn host_heading(
                 } else {
                     format!("{idle} idle")
                 };
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(" · MEM {} · {why}", need_with_model(&need, model)),
                     Tone::Yellow,
                 ));
             } else if enough > 0 {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(
                         " · {model_prefix}{enough}/{} ≥{}",
                         need.cards,
@@ -295,7 +311,7 @@ fn host_heading(
                     Tone::Yellow,
                 ));
             } else {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(" · no card ≥{}", size_mib(need.free_mib)),
                     Tone::Dim,
                 ));
@@ -308,7 +324,7 @@ fn host_heading(
                     !g.shared && g.mem_total > 0 && gpu_free_mib(g).unwrap_or(0) >= cfg.min_free_mib
                 })
                 .count();
-            ann.push(Seg::new(
+            primary.push(Seg::new(
                 format!(" · {enough}/{n} ≥{}", size_mib(cfg.min_free_mib)),
                 if enough > 0 { Tone::Green } else { Tone::Dim },
             ));
@@ -317,12 +333,12 @@ fn host_heading(
             let plan = total_plan(h, total_mib, cfg.max_util);
             let label = total_label(&plan, total_mib);
             if plan.available >= total_mib {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(" · TOTAL {}: {label}", size_mib(total_mib)),
                     Tone::Green,
                 ));
             } else if plan.allocated() > 0 {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(
                         " · TOTAL {}: {label} short {}",
                         size_mib(total_mib),
@@ -331,46 +347,46 @@ fn host_heading(
                     Tone::Yellow,
                 ));
             } else {
-                ann.push(Seg::new(
+                primary.push(Seg::new(
                     format!(" · TOTAL {}: no cards", size_mib(total_mib)),
                     Tone::Dim,
                 ));
             }
         }
     }
-    // Compact proxy answer sits after the GPU answer/fit and before machine
-    // metadata: only whether forwarding is normal, not why. Full detail is
+    // Forwarding health is part of the answer ("can this host take work
+    // now?"), so it stays on the primary line. Machine identity and sample
+    // age move to the peripheral tier below.
     if let Some(p) = &h.proxy {
         let state = p.forward_state(&cfg.local.proxy);
-        ann.push(Seg::new(" · proxy ", Tone::Dim));
-        ann.push(Seg::new(state.glyph(), forward_tone(state)));
+        primary.push(Seg::new(" · proxy ", Tone::Dim));
+        primary.push(Seg::new(state.glyph(), forward_tone(state)));
     }
     if let Some(m) = &h.magpie {
         let state = m.forward_state(&cfg.local.magpie, &h.alias);
-        ann.push(Seg::new(" · magpie ", Tone::Dim));
-        ann.push(Seg::new(state.glyph(), forward_tone(state)));
+        primary.push(Seg::new(" · magpie ", Tone::Dim));
+        primary.push(Seg::new(state.glyph(), forward_tone(state)));
     }
-    // PERIPHERAL: machine identity and load. These explain the answer but do
-    // not answer it, so they follow the GPU summary, stay dim, and join the
-    // wrapped annotation stream instead of pushing the host line past the
-    // terminal edge.
     if let Some(i) = &h.info {
-        ann.push(Seg::new(format!(" · {}", fit(&i.hostname, 36)), Tone::Dim));
+        if !meta.is_empty() {
+            meta.push(Seg::new("  ·  ", Tone::Faint));
+        }
+        meta.push(Seg::new(fit(&i.hostname, 36), Tone::Dim));
         if i.nproc > 0 {
-            ann.push(Seg::new(format!("  {}c", i.nproc), Tone::Dim));
+            meta.push(Seg::new(format!("  {}c", i.nproc), Tone::Dim));
         }
         if i.load[0] >= 0.0 {
-            ann.push(Seg::new(format!("  load {:.2}", i.load[0]), Tone::Dim));
+            meta.push(Seg::new(format!("  load {:.2}", i.load[0]), Tone::Dim));
         }
         if h.probe_ms >= 1000 {
-            ann.push(Seg::new(
+            meta.push(Seg::new(
                 format!("  probe {:.1}s", h.probe_ms as f64 / 1000.0),
                 Tone::Dim,
             ));
         }
         if cfg.show_ram {
             if let Some((u, t, p)) = h.ram() {
-                ann.push(Seg::new(format!("  RAM {u}/{t}G {p}%"), Tone::Dim));
+                meta.push(Seg::new(format!("  RAM {u}/{t}G {p}%"), Tone::Dim));
             }
         }
     }
@@ -383,8 +399,11 @@ fn host_heading(
             let grace =
                 Duration::from_secs(cfg.probe_interval_secs().saturating_mul(3).clamp(10, 300));
             if at.elapsed() > grace {
-                ann.push(Seg::new(
-                    format!(" · stale {}s", at.elapsed().as_secs()),
+                if !meta.is_empty() {
+                    meta.push(Seg::new("  ·  ", Tone::Faint));
+                }
+                meta.push(Seg::new(
+                    format!("stale {}s", at.elapsed().as_secs()),
                     Tone::Yellow,
                 ));
             }
@@ -394,19 +413,18 @@ fn host_heading(
     let segs_width = |segs: &[Seg]| -> usize { segs.iter().map(Seg::width).sum() };
     let mut lines = Vec::new();
     let mut cur = title;
-    let mut cur_w = segs_width(&cur.segs);
+    let cur_w = segs_width(&cur.segs);
 
-    if !ann.is_empty() {
-        let ann_w = segs_width(&ann);
+    if !primary.is_empty() {
+        let ann_w = segs_width(&primary);
         if cur_w + ann_w <= width {
-            cur.segs.extend(ann);
-            cur_w += ann_w;
+            cur.segs.extend(primary);
         } else {
             lines.push(cur);
             let mut l = StyledLine::new();
             l.push_raw("  ");
             let mut w = 2;
-            for seg in ann {
+            for seg in primary {
                 let mut seg = seg;
                 if w > 2 && w + seg.width() > width {
                     lines.push(l);
@@ -421,25 +439,57 @@ fn host_heading(
                 l.push(seg);
             }
             cur = l;
-            cur_w = w;
         }
+    }
+    lines.push(cur);
+
+    if !meta.is_empty() {
+        let mut l = StyledLine::new();
+        l.push_raw("  ");
+        let mut w = 2usize;
+        for mut seg in meta {
+            if w > 2 && w + seg.width() > width {
+                lines.push(l);
+                l = StyledLine::new();
+                l.push_raw("  ");
+                w = 2;
+                seg.text = seg.text.trim_start_matches("  ·  ").to_string();
+            }
+            w += seg.width();
+            l.push(seg);
+        }
+        lines.push(l);
     }
 
     if disk {
         let ds = disk_segs(h, roles);
         if !ds.is_empty() {
-            let ds_w = segs_width(&ds);
-            if cur_w + ds_w <= width {
-                cur.segs.extend(ds);
-            } else {
-                lines.push(cur);
-                let mut l = StyledLine::new();
-                l.segs.extend(ds);
-                cur = l;
+            let mut l = StyledLine::new();
+            l.push_raw("  ");
+            let mut w = 2usize;
+            let mut first = true;
+            for mut seg in ds {
+                if w > 2 && w + seg.width() > width {
+                    lines.push(l);
+                    l = StyledLine::new();
+                    l.push_raw("  ");
+                    w = 2;
+                    first = true;
+                }
+                if first {
+                    seg.text = seg.text.trim_start_matches("  │").trim_start().to_string();
+                }
+                w += seg.width();
+                l.push(seg);
+                first = false;
             }
+            lines.push(l);
         }
     }
-    lines.push(cur);
+    lines.extend(warning_lines(&h.probe.warnings, width));
+    for line in &mut lines {
+        clip_to_width(line, width);
+    }
     // A dim rule gives the eye a stable anchor between dense host blocks.
     if width >= 40 {
         let n = width.min(120).saturating_sub(2);
@@ -471,8 +521,8 @@ fn card_cols(width: usize) -> CardCols {
         10
     };
     let fixed = if wide {
-        // indent + GPU cell + model gap + FREE + two bar/percent groups
-        // + TEMP/PWR
+        // indent + GPU cell + model gap + FREE + two bar/percent groups +
+        // TEMP/PWR
         44 + bar_w * 2
     } else {
         50 + bar_w * 2
@@ -481,7 +531,9 @@ fn card_cols(width: usize) -> CardCols {
         wide,
         compact: width < 70,
         bar_w,
-        model_w: width.saturating_sub(fixed).clamp(8, 20),
+        model_w: width
+            .saturating_sub(fixed)
+            .clamp(8, if wide { 20 } else { 12 }),
     }
 }
 
@@ -683,7 +735,7 @@ fn card_line(g: &Gpu, width: usize) -> StyledLine {
 }
 
 /// The process owner is secondary information: keep the category word dim and
-/// the name at body weight. Bold is used for the card's primary capacity
+/// the name at body weight. Bold is reserved for the card's primary capacity
 /// figure, so a container name cannot outrank the answer ("can this card take
 /// my job?").
 fn push_owner(l: &mut StyledLine, owner: &str) {
@@ -712,7 +764,13 @@ pub(crate) fn set_highlight(l: &mut StyledLine, on: bool) {
     if !on {
         return;
     }
-    let prefix = if l.segs.first().is_some_and(|s| s.text.starts_with("  ")) {
+    // Only the block's leading two-space gutter becomes the ▸ marker.
+    // Indented continuation lines (four or more spaces) keep their alignment.
+    let prefix = if l
+        .segs
+        .first()
+        .is_some_and(|s| s.text.starts_with("  ") && !s.text.starts_with("   "))
+    {
         Some(2)
     } else if l.segs.first().is_some_and(|s| s.text.starts_with("▌ ")) {
         Some("▌ ".len())
@@ -728,33 +786,46 @@ pub(crate) fn set_highlight(l: &mut StyledLine, on: bool) {
     }
 }
 
-/// Largest meaningful compute process on one card, shown under its row. A
-/// container name is the useful owner; the Unix user is often root inside a
-/// container, so it is only a fallback for host processes. Tiny entries such
-/// as Xorg are ignored so an idle card does not look occupied.
-fn top_proc_line(h: &Host, gpu: i64, width: usize) -> Option<StyledLine> {
-    let card = h.gpus.iter().find(|g| g.index == gpu)?;
-    let floor = (card.mem_total.max(0) / 100).max(256);
-    let procs: Vec<&crate::model::Proc> = h
-        .procs
-        .iter()
-        .filter(|p| p.gpu == gpu && p.mem >= floor)
-        .collect();
-    let top = procs.iter().copied().max_by_key(|p| p.mem)?;
-
-    let mut l = StyledLine::new();
-    l.push(Seg::new("        top ", Tone::Dim));
-    l.push(Seg::new(format!("{} ", mib_g(top.mem)), Tone::Plain));
-    let more = if procs.len() > 1 {
-        format!("  ·  +{} more", procs.len() - 1)
-    } else {
-        String::new()
+/// The largest compute occupants of one card, rolled up by container. At most
+/// two groups are shown; anything beyond that is a count. A container name is
+/// the useful owner (the Unix user inside a container is usually root), and a
+/// plain process/PID is the fallback when Docker or cgroup data is absent.
+/// Equal-memory groups keep the longer-running one first so the row is stable.
+fn top_proc_lines(h: &Host, gpu: i64, width: usize) -> Vec<StyledLine> {
+    let Some(card) = h.gpus.iter().find(|g| g.index == gpu) else {
+        return Vec::new();
     };
-    let tail = format!("  ·  pid {}{}", top.pid, more);
-    let room = width.saturating_sub(12 + 7 + tail.width()).max(8);
-    push_owner(&mut l, &fit(&top.owner_label(), room));
-    l.push(Seg::new(tail, Tone::Dim));
-    Some(l)
+    let floor = (card.mem_total.max(0) / 100).max(256);
+    let groups = crate::model::proc_groups(&h.procs, gpu, floor);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, grp) in groups.iter().take(2).enumerate() {
+        let mut l = StyledLine::new();
+        let lead = if i == 0 {
+            "        top "
+        } else {
+            "            "
+        };
+        l.push(Seg::new(lead, Tone::Dim));
+        l.push(Seg::new(format!("{} ", mib_g(grp.mem)), Tone::Plain));
+        let mut tail = String::new();
+        if let Some(pid) = grp.pid {
+            tail.push_str(&format!("  ·  pid {pid}"));
+        }
+        if grp.processes > 1 {
+            tail.push_str(&format!("  ·  {} procs", grp.processes));
+        }
+        if i == 0 && groups.len() > 2 {
+            tail.push_str(&format!("  ·  +{} more", groups.len() - 2));
+        }
+        let room = width.saturating_sub(12 + 7 + tail.width()).max(8);
+        push_owner(&mut l, &fit(&grp.owner_label(), room));
+        l.push(Seg::new(tail, Tone::Dim));
+        out.push(l);
+    }
+    out
 }
 
 /// Remaining VRAM as a percentage, or None for shared-memory / unknown cards.
@@ -772,13 +843,13 @@ fn nearly_full(g: &Gpu) -> bool {
     mem_free_pct(g).is_some_and(|p| p <= 10)
 }
 
-fn card_state(g: &Gpu, report_full: bool) -> (&'static str, Tone) {
-    if report_full && nearly_full(g) {
-        ("full", Tone::Red)
-    } else {
-        let hr = headroom(g);
-        (headroom_text(hr), headroom_tone(hr))
-    }
+/// Card state is the utilization signal only. A nearly-full card still shows
+/// `idle` when the GPU is execute-idle; its memory bar and free figure carry
+/// the capacity fact. Keeping the two apart means "idle" never silently means
+/// "idle and empty".
+fn card_state(g: &Gpu, _report_full: bool) -> (&'static str, Tone) {
+    let hr = headroom(g);
+    (headroom_text(hr), headroom_tone(hr))
 }
 
 fn headroom_tone(h: Headroom) -> Tone {
@@ -836,10 +907,8 @@ fn fit_card_line(
         -1
     };
     // The free/fit views answer "can this card take a job", so they show the
-    // same figure they rank by: available VRAM,
-    // hardware-free VRAM everywhere else.
-    let hw_free = (g.mem_total - g.mem_used.max(0)).max(0);
-    let free = gpu_free_mib(g).unwrap_or(hw_free);
+    // same free VRAM figure they rank by.
+    let free = gpu_free_mib(g).unwrap_or_else(|| (g.mem_total - g.mem_used.max(0)).max(0));
 
     let mut l = StyledLine::new();
     l.push_raw("  ");
@@ -1078,7 +1147,7 @@ fn build_free_ranking(
     hdr.push(Seg::new("  · idle first", Tone::Dim));
     let idle = rows
         .iter()
-        .filter(|r| headroom(r.2) == Headroom::Idle && !nearly_full(r.2))
+        .filter(|r| headroom(r.2) == Headroom::Idle)
         .count();
     let pool: i64 = rows.iter().map(|r| r.3).sum();
     hdr.push(Seg::new(
@@ -1504,6 +1573,82 @@ pub fn build_free(
     lines
 }
 
+/// Split a word at the display-width boundary that fits `max_width`.
+/// Returns the longest prefix that fits and the remainder. A zero budget still
+/// consumes one character so callers always make progress.
+fn split_word_at_width(text: &str, max_width: usize) -> (&str, &str) {
+    let mut used = 0usize;
+    let mut split = text.len();
+    for (i, ch) in text.char_indices() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > max_width {
+            split = i;
+            break;
+        }
+        used += cw;
+    }
+    if split == 0 && !text.is_empty() {
+        let first = text.chars().next().map(char::len_utf8).unwrap_or(0);
+        split = first;
+    }
+    text.split_at(split)
+}
+
+/// Greedy word wrap with a fixed prefix on the first line and an indented
+/// continuation prefix. Words longer than the remaining width (paths, URLs,
+/// unbroken SSH errors) are split instead of overflowing the panel.
+fn wrap_note(prefix: &str, cont: &str, body: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
+    let mut out = Vec::new();
+    let mut l = StyledLine::new();
+    l.push(Seg::new(prefix, Tone::Dim));
+    let mut used = prefix.width();
+    let mut first_word = true;
+    for word in body.split_whitespace() {
+        let mut rest = word;
+        loop {
+            let sep = usize::from(!first_word);
+            let available = width.saturating_sub(used + sep);
+            if rest.width() <= available {
+                if sep > 0 {
+                    l.push_raw(" ");
+                    used += 1;
+                }
+                l.push(Seg::new(rest, tone));
+                used += rest.width();
+                first_word = false;
+                break;
+            }
+            if !first_word {
+                out.push(std::mem::take(&mut l));
+                l = StyledLine::new();
+                l.push(Seg::new(cont, Tone::Dim));
+                used = cont.width();
+                first_word = true;
+                continue;
+            }
+            let budget = available.max(1);
+            let (head, tail) = split_word_at_width(rest, budget);
+            if head.is_empty() {
+                break;
+            }
+            l.push(Seg::new(head, tone));
+            used += head.width();
+            if tail.is_empty() {
+                first_word = false;
+                break;
+            }
+            out.push(std::mem::take(&mut l));
+            l = StyledLine::new();
+            l.push(Seg::new(cont, Tone::Dim));
+            used = cont.width();
+            first_word = true;
+            rest = tail;
+        }
+    }
+    out.push(l);
+    out
+}
+
 /// The mount that contains `path`, preferring the longest match so a dataset
 /// below `/ssd` reports the space of the `/ssd` filesystem.
 fn fs_for_path<'a>(fs: &'a [Fs], path: &str) -> Option<&'a Fs> {
@@ -1616,7 +1761,7 @@ fn paths_lines(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine> {
     out
 }
 
-/// In the data view the table already lists every mount, so only the
+/// In the data view the table already lists every local mount, so only the
 /// configured labels are added, without repeating free-space numbers.
 fn layout_labels_line(h: &Host) -> Option<StyledLine> {
     let layout = h.layout.as_ref()?;
@@ -1643,12 +1788,41 @@ fn offline_enabled(cfg: &Config) -> bool {
         || !cfg.exclude.is_empty()
 }
 
+/// Wording for an empty GPU list, chosen from the GPU domain state so the user
+/// never sees "no NVIDIA GPU" for a probe that simply did not finish.
+fn gpu_empty_note(h: &Host) -> (&'static str, Tone) {
+    match h.probe.gpu {
+        DomainState::Ok => ("no NVIDIA GPU", Tone::Dim),
+        DomainState::Unsupported => ("no NVIDIA GPU (tool/driver absent)", Tone::Dim),
+        DomainState::Skipped => ("GPU not collected", Tone::Dim),
+        DomainState::Partial => ("GPU probe incomplete", Tone::Yellow),
+        DomainState::Unknown => ("GPU state unknown — probe unfinished", Tone::Yellow),
+    }
+}
+
+/// One indented yellow note per structured probe warning.
+fn warning_lines(warnings: &[ProbeWarning], width: usize) -> Vec<StyledLine> {
+    warnings
+        .iter()
+        .map(|w| {
+            let mut l = StyledLine::new();
+            l.push_raw("  ");
+            l.push(Seg::new("! ", Tone::Yellow));
+            l.push(Seg::new(
+                fit(&w.text(), width.saturating_sub(4)),
+                Tone::Yellow,
+            ));
+            l
+        })
+        .collect()
+}
+
 fn offline_line(h: &Host, width: usize) -> StyledLine {
     let err = h.error.clone().unwrap_or_else(|| "unreachable".into());
     let mut l = StyledLine::new();
     l.offline = true;
     l.host_marker = Some(h.alias.clone());
-    l.push(Seg::new("offline ", Tone::Yellow));
+    l.push(Seg::new("offline ", Tone::Red));
     l.push(Seg::new(h.label(), Tone::Plain));
     if !err.is_empty() {
         l.push(Seg::new(
@@ -1709,6 +1883,30 @@ fn shared_rows(online: &[&Host], roles: &Roles) -> Vec<SharedRow> {
     out
 }
 
+/// One compact row for each network filesystem. Shared mounts are listed
+/// once, not once per host that happens to mount the same export.
+fn shared_storage_lines(rows: &[SharedRow], width: usize) -> Vec<StyledLine> {
+    let mut lines = Vec::new();
+    for s in rows {
+        let tone = pct_tone(s.pct);
+        let mut l = StyledLine::new();
+        l.push(Seg::new("  shared  ", Tone::Dim));
+        l.push(Seg::new(format!("{}  ", s.mount), Tone::Plain));
+        l.push(Seg::new(format!("{}  ", s.fstype), Tone::Dim));
+        l.push(Seg::new(
+            format!("{} free / {}", human_kb(s.avail), human_kb(s.size)),
+            Tone::Plain,
+        ));
+        l.push(Seg::new(format!("  {}%", s.pct), tone));
+        if s.hosts > 1 {
+            l.push(Seg::new(format!("  · {} hosts", s.hosts), Tone::Dim));
+        }
+        clip_to_width(&mut l, width);
+        lines.push(l);
+    }
+    lines
+}
+
 /// Render the `all` view body: shared storage, then every host with every GPU
 /// card and its SYS/CODE/DATA totals. This is the full picture; `gpu` and
 /// `data` are the same information restricted to one section, not a different
@@ -1738,40 +1936,29 @@ pub fn build_all(
 
     let mut lines = Vec::new();
     let shared = shared_rows(&online, roles);
-    for s in &shared {
-        let tone = pct_tone(s.pct);
-        let mut l = StyledLine::new();
-        l.push(Seg::new("shared  ", Tone::Dim));
-        l.push(Seg::new(format!("{}  ", s.mount), Tone::Plain));
-        l.push(Seg::new(format!("{}  ", s.fstype), Tone::Dim));
-        l.push(Seg::new(
-            format!("{} free / {}", human_kb(s.avail), human_kb(s.size)),
-            Tone::Plain,
-        ));
-        l.push(Seg::new(format!("  {}%", s.pct), tone));
-        if s.hosts > 1 {
-            l.push(Seg::new(format!("  · {} hosts", s.hosts), Tone::Dim));
-        }
-        lines.push(l);
-    }
     if !shared.is_empty() {
+        lines.push(section_heading("shared storage", width));
+        lines.extend(shared_storage_lines(&shared, width));
         lines.push(StyledLine::new());
+    }
+    lines.push(section_heading("gpu fleet", width));
+    lines.push(StyledLine::new());
+
+    // One table header for the whole fleet. Repeating it above every host
+    // turned a comparison view into a stack of nearly identical mini-tables.
+    if online.iter().any(|h| !h.gpus.is_empty()) && card_cols(width).wide {
+        lines.push(card_header(width));
     }
 
     for h in online {
         lines.extend(host_heading(h, cfg, roles, true, width, total_mib));
         lines.extend(paths_lines(h, roles, width));
-        if card_cols(width).wide {
-            lines.push(card_header(width));
-        }
         for g in sorted_gpus(&h.gpus, sort_free) {
             let mut l = card_line(g, width);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
-                if let Some(t) = top_proc_line(h, g.index, width) {
-                    lines.push(t);
-                }
+                lines.extend(top_proc_lines(h, g.index, width));
             }
         }
         lines.push(StyledLine::new());
@@ -1803,24 +1990,23 @@ pub fn build_gpu(
     stable: &HashSet<CardKey>,
     total_mib: i64,
 ) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    for h in ordered(hosts, cfg) {
+    let mut lines = vec![section_heading("gpu fleet", width), StyledLine::new()];
+    let hosts_ordered = ordered(hosts, cfg);
+    if hosts_ordered.iter().any(|h| h.online && !h.gpus.is_empty()) && card_cols(width).wide {
+        lines.push(card_header(width));
+    }
+    for h in hosts_ordered {
         if !h.online {
             lines.push(offline_line(h, width));
             continue;
         }
         lines.extend(host_heading(h, cfg, roles, false, width, total_mib));
-        if card_cols(width).wide {
-            lines.push(card_header(width));
-        }
         for g in sorted_gpus(&h.gpus, sort_free) {
             let mut l = card_line(g, width);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
-                if let Some(t) = top_proc_line(h, g.index, width) {
-                    lines.push(t);
-                }
+                lines.extend(top_proc_lines(h, g.index, width));
             }
         }
 
@@ -1832,8 +2018,9 @@ pub fn build_gpu(
                 l.push_raw(" ");
                 l.push_raw(pad(&if p.mem >= 0 { mib_g(p.mem) } else { "-".into() }, 7));
                 l.push_raw(" ");
-                let room = width.saturating_sub(35).max(10);
+                let room = width.saturating_sub(36);
                 l.push(Seg::new(fit(&p.cmd, room), Tone::Dim));
+                clip_to_width(&mut l, width);
                 lines.push(l);
             }
         }
@@ -1851,24 +2038,51 @@ pub fn build_data(hosts: &[Host], cfg: &Config, roles: &Roles, width: usize) -> 
             .unwrap_or(4),
     );
     let role_w = 6;
-    let mount_w = 20.min(width.saturating_sub(host_w + role_w + 40)).max(8);
+    // Below 70 columns the seven-column table cannot fit. Keep the two
+    // decision columns (FREE, USE) and drop TYPE/USED/SIZE; the mount path is
+    // widened to use every remaining column instead of being clipped.
+    let compact = width < 70;
+    let mount_w = if compact {
+        width.saturating_sub(host_w + role_w + 17).clamp(6, 20)
+    } else {
+        20.min(width.saturating_sub(host_w + role_w + 42)).max(8)
+    };
+    let online: Vec<&Host> = hosts
+        .iter()
+        .filter(|h| h.online && host_visible(h, &cfg.filter, &cfg.exclude))
+        .collect();
+    let shared = shared_rows(&online, roles);
     let mut lines = Vec::new();
+    if !shared.is_empty() {
+        lines.push(section_heading("shared storage", width));
+        lines.extend(shared_storage_lines(&shared, width));
+        lines.push(StyledLine::new());
+    }
+    lines.push(section_heading("host storage", width));
     let mut hdr = StyledLine::new();
+    hdr.push_raw("  ");
     push_str_cell(&mut hdr, "HOST", host_w);
     hdr.push_raw(" ");
     push_str_cell(&mut hdr, "ROLE", role_w);
     hdr.push_raw(" ");
     push_str_cell(&mut hdr, "MOUNT", mount_w);
-    hdr.push_raw(" ");
-    push_str_cell(&mut hdr, "TYPE", 8);
-    hdr.push_raw(" ");
-    push_str_cell(&mut hdr, "SIZE", 7);
-    hdr.push_raw(" ");
-    push_str_cell(&mut hdr, "USED", 7);
-    hdr.push_raw(" ");
-    push_str_cell(&mut hdr, "FREE", 7);
-    hdr.push_raw(" ");
-    push_str_cell(&mut hdr, "USE", 4);
+    if compact {
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "FREE", 7);
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "USE", 4);
+    } else {
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "TYPE", 8);
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "SIZE", 7);
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "USED", 7);
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "FREE", 7);
+        hdr.push_raw(" ");
+        push_str_cell(&mut hdr, "USE", 4);
+    }
     hdr.segs.iter_mut().for_each(|s| s.tone = Tone::Accent);
     lines.push(hdr);
 
@@ -1880,7 +2094,7 @@ pub fn build_data(hosts: &[Host], cfg: &Config, roles: &Roles, width: usize) -> 
             if h.tried && offline_enabled(cfg) {
                 let mut l = StyledLine::new();
                 l.offline = true;
-                l.push(Seg::new("offline ", Tone::Yellow));
+                l.push(Seg::new("offline ", Tone::Red));
                 l.push(Seg::new(&h.alias, Tone::Plain));
                 if let Some(e) = &h.error {
                     l.push(Seg::new(
@@ -1894,33 +2108,159 @@ pub fn build_data(hosts: &[Host], cfg: &Config, roles: &Roles, width: usize) -> 
         }
         let mut rows: Vec<(Role, i64, Fs)> = dedup_fs(&h.fs)
             .into_iter()
-            .map(|f| (roles.classify_fs(&f), f.pct(), f))
+            .filter_map(|f| {
+                let role = roles.classify_fs(&f);
+                (role != Role::Shared).then_some((role, f.pct(), f))
+            })
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         for (role, pct, f) in rows {
             let mut l = StyledLine::new();
+            l.push_raw("  ");
             push_str_cell(&mut l, &h.label(), host_w);
             l.push_raw(" ");
             push_str_cell(&mut l, role.as_str(), role_w);
             l.push_raw(" ");
             push_str_cell(&mut l, &f.mount, mount_w);
-            l.push_raw(" ");
-            push_str_cell(&mut l, &f.fstype, 8);
-            l.push_raw(" ");
-            push_str_cell(&mut l, &human_kb(f.size), 7);
-            l.push_raw(" ");
-            push_str_cell(&mut l, &human_kb(f.used), 7);
-            l.push_raw(" ");
-            push_str_cell(&mut l, &human_kb(f.avail), 7);
-            l.push_raw(" ");
-            l.push(Seg::new(pad(&format!("{pct}%"), 4), pct_tone(pct)));
+            if compact {
+                l.push_raw(" ");
+                push_str_cell(&mut l, &human_kb(f.avail), 7);
+                l.push_raw(" ");
+                l.push(Seg::new(pad(&format!("{pct}%"), 4), pct_tone(pct)));
+            } else {
+                l.push_raw(" ");
+                push_str_cell(&mut l, &f.fstype, 8);
+                l.push_raw(" ");
+                push_str_cell(&mut l, &human_kb(f.size), 7);
+                l.push_raw(" ");
+                push_str_cell(&mut l, &human_kb(f.used), 7);
+                l.push_raw(" ");
+                push_str_cell(&mut l, &human_kb(f.avail), 7);
+                l.push_raw(" ");
+                l.push(Seg::new(pad(&format!("{pct}%"), 4), pct_tone(pct)));
+            }
             lines.push(l);
         }
         if let Some(l) = layout_labels_line(h) {
             lines.push(l);
         }
+        lines.extend(warning_lines(&h.probe.warnings, width));
     }
     lines
+}
+
+/// Display width of one styled line. Kept next to the layout helpers so every
+/// panel and table uses the same definition of "width" as the renderer.
+pub fn line_width(line: &StyledLine) -> usize {
+    line.segs.iter().map(Seg::width).sum()
+}
+
+/// A section divider with the visual weight of a heading and the ink of a
+/// rule. It is used between unrelated blocks of information, never as a
+/// substitute for a table header.
+pub fn section_heading(label: &str, width: usize) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("  ", Tone::Plain));
+    l.push(Seg::new("▍ ", Tone::Accent));
+    l.push(Seg::new(label.to_ascii_uppercase(), Tone::Accent));
+    l.push(Seg::new("  ", Tone::Faint));
+    let used = line_width(&l);
+    if width > used + 1 {
+        l.push(Seg::new("─".repeat(width - used - 1), Tone::Faint));
+    }
+    clip_to_width(&mut l, width);
+    l
+}
+
+/// Wrap a block of content in a rounded single-line panel. The title is part
+/// of the top border, which keeps dense dashboards from spending a whole row
+/// on a heading while still giving each section a clear visual boundary.
+///
+/// The returned lines are exactly `width` columns wide (when `width` is large
+/// enough), including the border and the right padding, so adjacent panels can
+/// be joined without guessing at internal widths.
+pub fn panel(title: &str, body: &[StyledLine], width: usize) -> Vec<StyledLine> {
+    if width < 12 {
+        return body.to_vec();
+    }
+    let inner_w = width - 4;
+    let title = fit(&title.to_ascii_uppercase(), width.saturating_sub(7));
+    let label = format!(" {title} ");
+    let fill = width.saturating_sub(5 + title.width());
+    let mut out = Vec::with_capacity(body.len() + 2);
+
+    let mut top = StyledLine::new();
+    top.push(Seg::new("╭─", Tone::Faint));
+    top.push(Seg::new(label, Tone::Accent));
+    top.push(Seg::new("─".repeat(fill), Tone::Faint));
+    top.push(Seg::new("╮", Tone::Faint));
+    out.push(top);
+
+    for source in body {
+        let mut content = source.clone();
+        clip_to_width(&mut content, inner_w);
+        let used = line_width(&content);
+        let mut line = StyledLine::new();
+        line.highlight = source.highlight;
+        line.offline = source.offline;
+        line.host_marker = source.host_marker.clone();
+        line.push(Seg::new("│ ", Tone::Faint));
+        line.segs.extend(content.segs);
+        if used < inner_w {
+            line.push(Seg::new(" ".repeat(inner_w - used), Tone::Plain));
+        }
+        line.push(Seg::new(" │", Tone::Faint));
+        out.push(line);
+    }
+
+    let mut bottom = StyledLine::new();
+    bottom.push(Seg::new("╰", Tone::Faint));
+    bottom.push(Seg::new("─".repeat(width.saturating_sub(2)), Tone::Faint));
+    bottom.push(Seg::new("╯", Tone::Faint));
+    out.push(bottom);
+    out
+}
+
+/// Join already-built line blocks side by side. Each block keeps its own
+/// width; missing rows are padded with blanks. This is deliberately a pure
+/// layout operation: it does not re-flow content, so caller-computed table
+/// columns stay intact.
+pub fn join_blocks(blocks: &[Vec<StyledLine>], gap: usize, width: usize) -> Vec<StyledLine> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let widths: Vec<usize> = blocks
+        .iter()
+        .map(|b| b.iter().map(line_width).max().unwrap_or(0))
+        .collect();
+    let height = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(height);
+    for row in 0..height {
+        let mut line = StyledLine::new();
+        for (i, block) in blocks.iter().enumerate() {
+            if i > 0 {
+                line.push(Seg::new(" ".repeat(gap), Tone::Faint));
+            }
+            match block.get(row) {
+                Some(source) => {
+                    let used = line_width(source);
+                    line.highlight |= source.highlight;
+                    line.offline |= source.offline;
+                    if line.host_marker.is_none() {
+                        line.host_marker = source.host_marker.clone();
+                    }
+                    line.segs.extend(source.segs.clone());
+                    if used < widths[i] {
+                        line.push(Seg::new(" ".repeat(widths[i] - used), Tone::Plain));
+                    }
+                }
+                None => line.push(Seg::new(" ".repeat(widths[i]), Tone::Plain)),
+            }
+        }
+        clip_to_width(&mut line, width);
+        out.push(line);
+    }
+    out
 }
 
 /// Final width safety for workspace lines whose content comes from several
@@ -1982,16 +2322,25 @@ pub fn workspace_offline_line(h: &Host, width: usize) -> StyledLine {
 pub fn build_workspace_data(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine> {
     let role_w = 6;
     let fixed = role_w + 6 + 8 + 7 + 7 + 7 + 4;
-    let mount_w = 24.min(width.saturating_sub(fixed)).max(8);
+    let mount_w = 24.min(width.saturating_sub(fixed + 2)).max(8);
     let mut lines = Vec::new();
     let fs = dedup_fs(&h.fs);
     if fs.is_empty() {
         let mut l = StyledLine::new();
-        l.push(Seg::new("  no filesystem data yet", Tone::Dim));
+        let (note, tone) = match h.probe.storage {
+            DomainState::Ok => ("no filesystem data reported", Tone::Dim),
+            DomainState::Skipped => ("storage not collected", Tone::Dim),
+            DomainState::Partial => ("storage probe incomplete", Tone::Yellow),
+            DomainState::Unsupported => ("storage unsupported", Tone::Dim),
+            DomainState::Unknown => ("storage state unknown — probe unfinished", Tone::Yellow),
+        };
+        l.push(Seg::new(format!("  {note}"), tone));
         lines.push(l);
+        lines.extend(warning_lines(&h.probe.warnings, width));
         return lines;
     }
     let mut hdr = StyledLine::new();
+    hdr.push_raw("  ");
     push_str_cell(&mut hdr, "ROLE", role_w);
     hdr.push_raw(" ");
     push_str_cell(&mut hdr, "MOUNT", mount_w);
@@ -2015,6 +2364,7 @@ pub fn build_workspace_data(h: &Host, roles: &Roles, width: usize) -> Vec<Styled
     rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     for (role, pct, f) in rows {
         let mut l = StyledLine::new();
+        l.push_raw("  ");
         push_str_cell(&mut l, role.as_str(), role_w);
         l.push_raw(" ");
         push_str_cell(&mut l, &f.mount, mount_w);
@@ -2033,6 +2383,7 @@ pub fn build_workspace_data(h: &Host, roles: &Roles, width: usize) -> Vec<Styled
     if let Some(l) = layout_labels_line(h) {
         lines.push(l);
     }
+    lines.extend(warning_lines(&h.probe.warnings, width));
     for l in &mut lines {
         clip_to_width(l, width);
     }
@@ -2051,10 +2402,11 @@ pub fn build_workspace_gpu(
     let mut lines = Vec::new();
     if h.gpus.is_empty() {
         let mut l = StyledLine::new();
-        l.push(Seg::new("  no NVIDIA GPU", Tone::Dim));
+        let (note, tone) = gpu_empty_note(h);
+        l.push(Seg::new(format!("  {note}"), tone));
         lines.push(l);
     } else {
-        if card_cols(width).wide {
+        if !h.gpus.is_empty() && card_cols(width).wide {
             lines.push(card_header(width));
         }
         for g in sorted_gpus(&h.gpus, sort_free) {
@@ -2062,9 +2414,7 @@ pub fn build_workspace_gpu(
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
-                if let Some(t) = top_proc_line(h, g.index, width) {
-                    lines.push(t);
-                }
+                lines.extend(top_proc_lines(h, g.index, width));
             }
         }
     }
@@ -2081,6 +2431,7 @@ pub fn build_workspace_gpu(
             lines.push(l);
         }
     }
+    lines.extend(warning_lines(&h.probe.warnings, width));
     for l in &mut lines {
         clip_to_width(l, width);
     }
@@ -2135,7 +2486,8 @@ pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> Sty
     let mut l = StyledLine::new();
     l.push(Seg::new("  gpu      ", Tone::Dim));
     if h.gpus.is_empty() {
-        l.push(Seg::new("no NVIDIA GPU", Tone::Dim));
+        let (note, tone) = gpu_empty_note(h);
+        l.push(Seg::new(note, tone));
         return l;
     }
     if h.gpus.iter().any(|g| g.shared) {
@@ -2154,7 +2506,7 @@ pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> Sty
     let free_cards = h
         .gpus
         .iter()
-        .filter(|g| headroom(g) == Headroom::Idle && !nearly_full(g))
+        .filter(|g| headroom(g) == Headroom::Idle)
         .count();
     let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
     if let Some(m) = max_free {
@@ -2255,10 +2607,7 @@ pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> Sty
 }
 
 fn workspace_disk_lines(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine> {
-    let paths = paths_lines(h, roles, width);
-    if !paths.is_empty() {
-        return paths;
-    }
+    let mut lines = Vec::new();
     let mut l = StyledLine::new();
     l.push(Seg::new("  disk     ", Tone::Dim));
     let fs = dedup_fs(&h.fs);
@@ -2285,7 +2634,23 @@ fn workspace_disk_lines(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine
     if first {
         l.push(Seg::new("no local filesystem summary", Tone::Dim));
     }
-    vec![l]
+    lines.push(l);
+    // Keep the configured/tight path detail after the aggregate summary. The
+    // summary answers "is any role nearly full?"; paths answer "which exact
+    // mount do I open?". Previously paths replaced the summary entirely.
+    for mut p in paths_lines(h, roles, width) {
+        if let Some(first) = p.segs.first_mut() {
+            // Match the 11-column label gutter used by system/gpu/net/agent.
+            if first.text.starts_with("  paths  ") {
+                first.text = first.text.replacen("  paths  ", "  paths    ", 1);
+            }
+        }
+        lines.push(p);
+    }
+    for l in &mut lines {
+        clip_to_width(l, width);
+    }
+    lines
 }
 
 fn workspace_net_line(h: &Host, cfg: &Config) -> StyledLine {
@@ -2296,31 +2661,224 @@ fn workspace_net_line(h: &Host, cfg: &Config) -> StyledLine {
             l.push(Seg::new("   ·   ", Tone::Faint));
         }
         let health = net_channel_health(h, *channel, cfg);
-        let spec = net_row_spec(h, *channel, cfg);
+        let (service, service_tone) = match channel {
+            NetChannel::Proxy => net_service_cell(h.proxy.as_ref().map(|s| &s.local)),
+            NetChannel::Magpie => net_service_cell(h.magpie.as_ref().map(|s| &s.local)),
+        };
         l.push(Seg::new(channel.label(), Tone::Plain));
         l.push(Seg::new(" ", Tone::Plain));
         l.push(Seg::new(health.glyph(), proxy_tone(health)));
-        l.push(Seg::new(format!(" {}", spec.service.0), spec.service.1));
+        l.push(Seg::new(format!(" {service}"), service_tone));
     }
     l
 }
 
-/// Host overview: system identity, GPU availability, storage paths and the two
-/// net channels. The agent summary is appended by `agent_ui` because it uses
-/// the agent probe layout helpers.
-pub fn workspace_overview_lines(
+/// At-a-glance four-card dashboard for the workspace overview. Each card is a
+/// real panel (not a text heading), so wide terminals get a compact multi-panel
+/// answer before the detailed sections: host identity/state, GPU headroom,
+/// forwarding health and agent readiness.
+pub fn workspace_stat_cards(h: &Host, cfg: &Config, width: usize) -> Vec<StyledLine> {
+    if width < 64 {
+        return Vec::new();
+    }
+    let count = if width >= 132 { 4 } else { 2 };
+    let gap = 1usize;
+    let card_w = (width.saturating_sub(gap * (count - 1))) / count;
+    let mut cards: Vec<Vec<StyledLine>> = Vec::new();
+
+    // HOST: state is the first answer, identity explains it.
+    let (state, state_tone) = if h.online {
+        ("● online", Tone::Green)
+    } else if h.tried {
+        ("○ offline", Tone::Red)
+    } else {
+        ("◌ checking", Tone::Dim)
+    };
+    let mut host_body = Vec::new();
+    let mut l = StyledLine::new();
+    l.push(Seg::new(state, state_tone));
+    if let Some(info) = &h.info {
+        l.push(Seg::new("  ", Tone::Faint));
+        let name_w = card_w.saturating_sub(14).max(8);
+        l.push(Seg::new(fit(&info.hostname, name_w), Tone::Plain));
+    }
+    host_body.push(l);
+    let mut meta = StyledLine::new();
+    if let Some(info) = &h.info {
+        if info.nproc > 0 {
+            meta.push(Seg::new(format!("{} cores", info.nproc), Tone::Dim));
+        }
+        if info.load[0] >= 0.0 {
+            if !meta.segs.is_empty() {
+                meta.push(Seg::new(" · ", Tone::Faint));
+            }
+            meta.push(Seg::new(format!("load {:.2}", info.load[0]), Tone::Dim));
+        }
+        if info.uptime > 0 {
+            if !meta.segs.is_empty() {
+                meta.push(Seg::new(" · ", Tone::Faint));
+            }
+            meta.push(Seg::new(
+                format!("up {}", fmt_uptime(info.uptime)),
+                Tone::Dim,
+            ));
+        }
+    }
+    if meta.segs.is_empty() {
+        meta.push(Seg::new(
+            if h.online {
+                "agentless probe"
+            } else {
+                "no sample"
+            },
+            Tone::Dim,
+        ));
+    }
+    host_body.push(meta);
+    for w in &h.probe.warnings {
+        let mut l = StyledLine::new();
+        l.push(Seg::new("! ", Tone::Yellow));
+        l.push(Seg::new(
+            fit(&w.text(), card_w.saturating_sub(4)),
+            Tone::Yellow,
+        ));
+        host_body.push(l);
+    }
+    cards.push(panel("HOST", &host_body, card_w));
+
+    // GPU: the capacity answer, then availability context.
+    let mut gpu_body = Vec::new();
+    let mut l = StyledLine::new();
+    if h.gpus.iter().any(|g| g.shared) {
+        l.push(Seg::new("shared memory", Tone::Dim));
+    } else if h.gpus.is_empty() {
+        let (note, tone) = gpu_empty_note(h);
+        l.push(Seg::new(note, tone));
+    } else {
+        let n = h.gpus.len();
+        let idle = h
+            .gpus
+            .iter()
+            .filter(|g| headroom(g) == Headroom::Idle)
+            .count();
+        let max_free = h.gpus.iter().filter_map(gpu_free_mib).max().unwrap_or(0);
+        l.push(Seg::new(
+            format!("{idle}/{n} idle"),
+            if idle > 0 { Tone::Green } else { Tone::Yellow },
+        ));
+        l.push(Seg::new(" · max free ", Tone::Dim));
+        l.push(Seg::new(mib_g(max_free), Tone::Bold));
+    }
+    gpu_body.push(l);
+    let mut sub = StyledLine::new();
+    if let Some(need) = cfg.need {
+        let groups = fit_groups(h, &need, cfg.max_util, cfg.same_model);
+        let best = groups.first();
+        let enough = best.map(|g| g.cards.len()).unwrap_or(0);
+        if enough >= need.cards {
+            sub.push(Seg::new(
+                format!(
+                    "FIT {}",
+                    need_with_model(&need, best.map(|g| g.model.as_str()).unwrap_or(""))
+                ),
+                Tone::Green,
+            ));
+        } else {
+            sub.push(Seg::new(
+                format!("need {}", need_label(&need)),
+                Tone::Yellow,
+            ));
+        }
+    } else {
+        sub.push(Seg::new("live capacity", Tone::Dim));
+    }
+    gpu_body.push(sub);
+    cards.push(panel("GPU", &gpu_body, card_w));
+
+    // NETWORK: one line per independent forwarding channel.
+    let mut net_body = Vec::new();
+    for channel in NetChannel::ALL {
+        let health = net_channel_health(h, channel, cfg);
+        let mut l = StyledLine::new();
+        l.push(Seg::new(format!("{} ", channel.label()), Tone::Dim));
+        l.push(Seg::new(health.glyph(), proxy_tone(health)));
+        l.push(Seg::new(
+            format!(" {}", health_word(health)),
+            proxy_tone(health),
+        ));
+        net_body.push(l);
+    }
+    cards.push(panel("NETWORK", &net_body, card_w));
+
+    // AGENT: Magpie process plus detected harness count; unknown is honest.
+    let mut agent_body = Vec::new();
+    let mut l = StyledLine::new();
+    if let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) {
+        if probe.ssh_error.is_some() {
+            l.push(Seg::new("ssh failed", Tone::Red));
+        } else if !probe.installed() {
+            l.push(Seg::new("magpie none", Tone::Dim));
+        } else if !probe.running() {
+            l.push(Seg::new("magpie down", Tone::Red));
+        } else {
+            l.push(Seg::new("magpie run", Tone::Green));
+        }
+    } else {
+        l.push(Seg::new("not checked", Tone::Dim));
+    }
+    agent_body.push(l);
+    let mut sub = StyledLine::new();
+    if let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) {
+        if probe.ssh_error.is_none() {
+            let rows = probe.rows_or_core();
+            let detected = rows.iter().filter(|r| r.installed).count();
+            sub.push(Seg::new(
+                format!("agents {detected}/{}", rows.len()),
+                if detected > 0 { Tone::Plain } else { Tone::Dim },
+            ));
+        }
+    }
+    if sub.segs.is_empty() {
+        sub.push(Seg::new("press r to check", Tone::Dim));
+    }
+    agent_body.push(sub);
+    cards.push(panel("AGENT", &agent_body, card_w));
+
+    if count == 2 {
+        let top = join_blocks(&cards[0..2], gap, width);
+        let bottom = join_blocks(&cards[2..4], gap, width);
+        let mut out = top;
+        out.extend(bottom);
+        out
+    } else {
+        join_blocks(&cards, gap, width)
+    }
+}
+
+fn health_word(health: Health) -> &'static str {
+    match health {
+        Health::Ok => "normal",
+        Health::Warn => "warning",
+        Health::Fail => "failed",
+        Health::Unchecked => "unchecked",
+        Health::Stopped => "stopped",
+        Health::Missing => "none",
+    }
+}
+
+/// Host identity/storage/net block used inside the workspace HOST panel.
+/// The GPU capacity block has its own dashboard card and tab, so this helper
+/// deliberately omits it instead of repeating the same facts.
+pub fn workspace_host_lines(
     h: &Host,
     cfg: &Config,
     roles: &Roles,
     width: usize,
-    total_mib: i64,
 ) -> Vec<StyledLine> {
-    let mut lines = vec![
-        workspace_system_line(h, cfg),
-        workspace_gpu_summary_line(h, cfg, total_mib),
-    ];
+    let mut lines = vec![workspace_system_line(h, cfg)];
     lines.extend(workspace_disk_lines(h, roles, width));
     lines.push(workspace_net_line(h, cfg));
+    lines.extend(warning_lines(&h.probe.warnings, width));
     for l in &mut lines {
         clip_to_width(l, width);
     }
@@ -2329,35 +2887,14 @@ pub fn workspace_overview_lines(
 
 // ------------------------------------------------------------- net view ----
 
-fn net_cell(l: &mut StyledLine, text: &str, width: usize, tone: Tone) {
-    l.push(Seg::new(pad(&fit(text, width), width), tone));
-}
-
 fn net_service_cell(local: Option<&LocalService>) -> (String, Tone) {
+    if local.is_some_and(|l| l.crash_looping()) {
+        return ("retrying".into(), Tone::Red);
+    }
     match local.map(|l| l.status).unwrap_or(LocalStatus::Missing) {
         LocalStatus::Running => ("running".into(), Tone::Green),
         LocalStatus::Stopped => ("stopped".into(), Tone::Yellow),
         LocalStatus::Missing => ("none".into(), Tone::Dim),
-    }
-}
-
-fn net_tunnel_cell(l: &mut StyledLine, local: Option<&LocalService>, width: usize) {
-    let Some(f) = local.and_then(|l| l.forward.as_ref()) else {
-        net_cell(l, "–", width, Tone::Dim);
-        return;
-    };
-    let port = f.port.to_string();
-    let rest = format!("→{}", f.upstream);
-    let full = format!("{port}{rest}");
-    if full.width() <= width {
-        let port_w = port.width();
-        let rest = fit(&rest, width.saturating_sub(port_w));
-        let rest_w = rest.width();
-        l.push(Seg::new(port, Tone::Bold));
-        l.push(Seg::new(rest, Tone::Dim));
-        l.push_raw(" ".repeat(width.saturating_sub(port_w + rest_w)));
-    } else {
-        l.push(Seg::new(pad(&fit(&full, width), width), Tone::Dim));
     }
 }
 
@@ -2535,8 +3072,28 @@ fn net_notes(
             Tone::Yellow,
         ));
     }
-    if state.local.status != LocalStatus::Running {
-        if let Some(err) = &state.local.last_error {
+    push_launch_notes(&state.local, width, lines);
+}
+
+/// LaunchAgent crash-loop details and the remote-listener hint. The hint is
+/// diagnostic only: an older sshd child can keep a port bound while the new
+/// tunnel fails EADDRINUSE, but the end-to-end probe above is what decides
+/// whether the path is actually usable.
+fn push_launch_notes(local: &LocalService, width: usize, lines: &mut Vec<StyledLine>) {
+    if local.crash_looping() {
+        lines.extend(wrap_note(
+            "  ! ",
+            "    ",
+            &format!(
+                "launchd keeps retrying (last exit {}); the local job is not currently serving",
+                local.last_exit.unwrap_or(1)
+            ),
+            width,
+            Tone::Red,
+        ));
+    }
+    if local.status != LocalStatus::Running {
+        if let Some(err) = &local.last_error {
             lines.extend(wrap_note(
                 "  ! ",
                 "    ",
@@ -2544,6 +3101,19 @@ fn net_notes(
                 width,
                 Tone::Yellow,
             ));
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("eaddrinuse")
+                || lower.contains("address already in use")
+                || lower.contains("port forwarding failed")
+            {
+                lines.extend(wrap_note(
+                    "    ",
+                    "    ",
+                    "hint: the remote port may still be held by an older sshd session; an end-to-end probe decides whether the old path is usable",
+                    width,
+                    Tone::Dim,
+                ));
+            }
         }
     }
 }
@@ -2570,17 +3140,7 @@ fn net_magpie_notes(
             Tone::Yellow,
         ));
     }
-    if state.local.status != LocalStatus::Running {
-        if let Some(err) = &state.local.last_error {
-            lines.extend(wrap_note(
-                "  ! ",
-                "    ",
-                &format!("last launch error: {err}"),
-                width,
-                Tone::Yellow,
-            ));
-        }
-    }
+    push_launch_notes(&state.local, width, lines);
 }
 
 pub fn net_local_gateways_line(cfg: &Config) -> StyledLine {
@@ -2634,87 +3194,6 @@ pub fn build_net(hosts: &[Host], cfg: &Config, width: usize) -> Vec<StyledLine> 
     build_net_view(hosts, cfg, width, None).lines
 }
 
-struct NetRowSpec<'a> {
-    health: Health,
-    has_service: bool,
-    service: (String, Tone),
-    tunnel_local: Option<&'a LocalService>,
-    remote: (String, Tone),
-    listen: (String, Tone),
-    reach: (String, Tone),
-    checked: &'a str,
-}
-
-fn wrap_note(prefix: &str, cont: &str, body: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
-    let mut out = Vec::new();
-    let mut l = StyledLine::new();
-    l.push(Seg::new(prefix, Tone::Dim));
-    let mut used = prefix.width();
-    let mut first_word = true;
-    for word in body.split_whitespace() {
-        let w = word.width();
-        if !first_word && used + 1 + w > width && used > prefix.width() {
-            out.push(l);
-            l = StyledLine::new();
-            l.push(Seg::new(cont, Tone::Dim));
-            used = cont.width();
-            first_word = true;
-        }
-        if !first_word {
-            l.push_raw(" ");
-            used += 1;
-        }
-        l.push(Seg::new(word, tone));
-        used += w;
-        first_word = false;
-    }
-    out.push(l);
-    out
-}
-
-fn net_row_spec<'a>(h: &'a Host, channel: NetChannel, cfg: &Config) -> NetRowSpec<'a> {
-    match channel {
-        NetChannel::Proxy => {
-            let state = h.proxy.as_ref();
-            let local = state.map(|s| &s.local);
-            let checked = state
-                .and_then(|s| s.remote.checked_at.as_deref())
-                .unwrap_or("–");
-            NetRowSpec {
-                health: state
-                    .map(|s| s.health(&cfg.local.proxy))
-                    .unwrap_or(Health::Missing),
-                has_service: local.is_some_and(|l| l.status != LocalStatus::Missing),
-                service: net_service_cell(local),
-                tunnel_local: local,
-                remote: net_env_cell(state),
-                listen: net_listen_cell(state),
-                reach: net_reach_cell(state),
-                checked,
-            }
-        }
-        NetChannel::Magpie => {
-            let state = h.magpie.as_ref();
-            let local = state.map(|s| &s.local);
-            let checked = state
-                .and_then(|s| s.remote.checked_at.as_deref())
-                .unwrap_or("–");
-            NetRowSpec {
-                health: state
-                    .map(|s| s.health(&cfg.local.magpie, &h.alias))
-                    .unwrap_or(Health::Missing),
-                has_service: local.is_some_and(|l| l.status != LocalStatus::Missing),
-                service: net_service_cell(local),
-                tunnel_local: local,
-                remote: net_magpie_config_cell(state),
-                listen: net_magpie_listen_cell(state, &cfg.local.magpie, &h.alias),
-                reach: net_magpie_reach_cell(state),
-                checked,
-            }
-        }
-    }
-}
-
 fn net_channel_health(h: &Host, channel: NetChannel, cfg: &Config) -> Health {
     match channel {
         NetChannel::Proxy => h
@@ -2731,17 +3210,34 @@ fn net_channel_health(h: &Host, channel: NetChannel, cfg: &Config) -> Health {
 }
 
 /// Host heading shared by the wide and narrow net layouts. The alias appears
-/// once per host block; the two channel cards beneath it carry the prominent
-/// `proxy` / `magpie` titles instead of repeating the host name on every row.
-fn net_host_heading(h: &Host) -> StyledLine {
+/// once per host block; the right edge carries a one-glance summary of both
+/// channels so a long host list can be scanned without reading every chain.
+fn net_host_heading(h: &Host, cfg: &Config, width: usize) -> StyledLine {
     let mut l = StyledLine::new();
     l.push(Seg::new("▌ ", Tone::Accent));
     l.push(Seg::new(h.label(), Tone::Bold));
+    let proxy = net_channel_health(h, NetChannel::Proxy, cfg);
+    let magpie = net_channel_health(h, NetChannel::Magpie, cfg);
+    let proxy_glyph = proxy.glyph();
+    let magpie_glyph = magpie.glyph();
+    let summary_w = "proxy ".width()
+        + proxy_glyph.width()
+        + " · ".width()
+        + "magpie ".width()
+        + magpie_glyph.width();
+    let used = 2 + h.label().width();
+    if used + 2 + summary_w <= width {
+        l.push_raw(" ".repeat(width - used - summary_w));
+        l.push(Seg::new("proxy ", Tone::Dim));
+        l.push(Seg::new(proxy_glyph, proxy_tone(proxy)));
+        l.push(Seg::new(" · ", Tone::Faint));
+        l.push(Seg::new("magpie ", Tone::Dim));
+        l.push(Seg::new(magpie_glyph, proxy_tone(magpie)));
+    }
     l
 }
 
-/// Fixed-width channel cell for the wide net table: bold channel name plus the
-/// coloured detailed-health glyph.
+/// Channel prefix: bold channel name plus the coloured detailed-health glyph.
 fn net_channel_cell(l: &mut StyledLine, channel: NetChannel, health: Health, width: usize) {
     let label = channel.label();
     let glyph = health.glyph();
@@ -2752,42 +3248,299 @@ fn net_channel_cell(l: &mut StyledLine, channel: NetChannel, health: Health, wid
     l.push_raw(" ".repeat(width.saturating_sub(used)));
 }
 
-/// Wrap detail fields for a narrow channel card, keeping a four-space gutter
-/// and separator dots between fields. The first segment starts with two
-/// spaces so selection replaces them with the `▸ ` marker without shifting.
-fn wrap_net_fields(fields: Vec<Vec<Seg>>, width: usize) -> Vec<StyledLine> {
-    const INDENT: &str = "    ";
-    const SEP: &str = "  ·  ";
+/// Split one segment at an exact display width so long SSH errors or provider
+/// URLs can wrap without being clipped.
+fn split_seg_width(seg: &Seg, max_width: usize) -> Vec<Seg> {
+    let limit = max_width.max(1);
+    if seg.width() <= limit {
+        return vec![seg.clone()];
+    }
     let mut out = Vec::new();
+    let mut rest = seg.text.as_str();
+    while rest.width() > limit {
+        let mut used = 0usize;
+        let mut cut = rest.len();
+        let mut last_space = None;
+        for (i, ch) in rest.char_indices() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + cw > limit {
+                cut = i;
+                break;
+            }
+            used += cw;
+            if ch.is_whitespace() {
+                last_space = Some(i + ch.len_utf8());
+            }
+        }
+        // Prefer a word boundary when it leaves a reasonably full first piece;
+        // this keeps `listen 127.0.0.1:34250` intact instead of breaking an IP.
+        if let Some(space) = last_space {
+            if rest[..space].width() >= limit / 2 {
+                cut = space;
+            }
+        }
+        if cut == 0 {
+            cut = rest.chars().next().map(char::len_utf8).unwrap_or(0);
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push(Seg::new(head, seg.tone));
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        out.push(Seg::new(rest, seg.tone));
+    }
+    out
+}
+
+/// Render a chain of status nodes after a channel prefix, e.g.
+/// `proxy ✓  ✓ local ... → ✓ remote ... → ✗ reach ...`. Nodes wrap at arrow
+/// boundaries and long segments split to fit; continuation lines align under
+/// the first node. The first line starts with two spaces so selection can
+/// replace them with the `▸ ` marker.
+fn chain_line(prefix: Vec<Seg>, nodes: Vec<Vec<Seg>>, width: usize) -> Vec<StyledLine> {
+    let arrow = " → ";
+    let width = width.max(32);
+    let prefix_w: usize = prefix.iter().map(Seg::width).sum();
+    let cont_w = prefix_w.min(width.saturating_sub(16));
+    let cont = " ".repeat(cont_w);
+    let cont_budget = width.saturating_sub(cont_w).max(1);
+    let mut out: Vec<StyledLine> = Vec::new();
     let mut cur = StyledLine::new();
-    cur.push_raw(INDENT);
-    let mut cur_w = INDENT.width();
-    for field in fields {
-        let fw: usize = field.iter().map(Seg::width).sum();
-        let sep_w = if cur_w > INDENT.width() {
-            SEP.width()
-        } else {
-            0
-        };
-        if cur_w > INDENT.width() && cur_w + sep_w + fw > width {
-            out.push(cur);
-            cur = StyledLine::new();
-            cur.push_raw(INDENT);
-            cur_w = INDENT.width();
+    for seg in prefix {
+        cur.push(seg);
+    }
+    let mut cur_w = prefix_w;
+    let mut have_node = false;
+    for node in nodes {
+        // Split the node into pieces that fit on a continuation line.
+        let mut pieces: Vec<Vec<Seg>> = Vec::new();
+        let mut current: Vec<Seg> = Vec::new();
+        let mut cw = 0usize;
+        for seg in &node {
+            for part in split_seg_width(seg, cont_budget.saturating_sub(2)) {
+                let pw = part.width();
+                if cw > 0 && cw + pw > cont_budget.saturating_sub(2) {
+                    pieces.push(std::mem::take(&mut current));
+                    cw = 0;
+                }
+                cw += pw;
+                current.push(part);
+            }
         }
-        if cur_w > INDENT.width() {
-            cur.push(Seg::new(SEP, Tone::Faint));
-            cur_w += SEP.width();
+        if !current.is_empty() {
+            pieces.push(current);
         }
-        for seg in field {
-            cur_w += seg.width();
-            cur.push(seg);
+        for piece in pieces {
+            let pw: usize = piece.iter().map(Seg::width).sum();
+            let sep_w = if have_node { arrow.width() } else { 0 };
+            if cur_w + sep_w + pw > width {
+                out.push(std::mem::take(&mut cur));
+                cur.push_raw(cont.clone());
+                cur_w = cont_w;
+                have_node = false;
+            }
+            if have_node {
+                cur.push(Seg::new(arrow, Tone::Faint));
+                cur_w += arrow.width();
+            }
+            for seg in piece {
+                cur_w += seg.width();
+                cur.push(seg);
+            }
+            have_node = true;
         }
     }
-    if cur_w > INDENT.width() || out.is_empty() {
+    if !cur.segs.is_empty() {
         out.push(cur);
     }
     out
+}
+
+fn node(glyph: &str, glyph_tone: Tone, label: &str, value: String, value_tone: Tone) -> Vec<Seg> {
+    vec![
+        Seg::new(glyph, glyph_tone),
+        Seg::new(format!(" {label} "), Tone::Dim),
+        Seg::new(value, value_tone),
+    ]
+}
+
+fn reach_glyph_for(text: &str, tone: Tone) -> (&'static str, Tone) {
+    if text == "–" {
+        ("–", Tone::Dim)
+    } else if text.starts_with("checking") {
+        ("…", Tone::Dim)
+    } else if text == "unchecked" {
+        ("?", Tone::Dim)
+    } else {
+        match tone {
+            Tone::Green => ("✓", Tone::Green),
+            Tone::Red => ("✗", Tone::Red),
+            Tone::Yellow => ("!", Tone::Yellow),
+            _ => ("?", Tone::Dim),
+        }
+    }
+}
+
+fn proxy_chain_nodes(h: &Host, _cfg: &Config) -> Vec<Vec<Seg>> {
+    let state = h.proxy.as_ref();
+    let local = state.map(|s| &s.local);
+    let mut nodes = Vec::new();
+    // 1. Local LaunchAgent + tunnel.
+    nodes.push(match local {
+        None => node("–", Tone::Dim, "local", "no service".into(), Tone::Dim),
+        Some(l) if l.status == LocalStatus::Running => {
+            let (text, tone) = match &l.forward {
+                Some(f) => (
+                    format!("running · tunnel {}→{}", f.port, f.upstream),
+                    Tone::Plain,
+                ),
+                None => ("running · no -R tunnel".into(), Tone::Yellow),
+            };
+            let glyph_tone = if tone == Tone::Yellow {
+                Tone::Yellow
+            } else {
+                Tone::Green
+            };
+            node(
+                if tone == Tone::Yellow { "!" } else { "✓" },
+                glyph_tone,
+                "local",
+                text,
+                tone,
+            )
+        }
+        Some(l) if l.crash_looping() => node(
+            "✗",
+            Tone::Red,
+            "local",
+            format!("retrying · last exit {}", l.last_exit.unwrap_or(1)),
+            Tone::Red,
+        ),
+        Some(_) => node("off", Tone::Yellow, "local", "stopped".into(), Tone::Yellow),
+    });
+    // 2. Remote env + listener.
+    let remote_node = match state {
+        Some(st) => match &st.remote.last {
+            None => node("?", Tone::Dim, "remote", "unchecked".into(), Tone::Dim),
+            Some(p) if p.ssh_error.is_some() => {
+                node("✗", Tone::Red, "remote", "ssh failed".into(), Tone::Red)
+            }
+            Some(_) => {
+                let (env, env_tone) = net_env_cell(state);
+                let (listen, listen_tone) = net_listen_cell(state);
+                let warn = env_tone == Tone::Yellow
+                    || env_tone == Tone::Red
+                    || listen_tone == Tone::Yellow
+                    || env == "–";
+                let tone = if warn { Tone::Yellow } else { Tone::Green };
+                let glyph = if warn { "!" } else { "✓" };
+                node(
+                    glyph,
+                    tone,
+                    "remote",
+                    format!("env {env} · listen {listen}"),
+                    if warn { Tone::Yellow } else { Tone::Plain },
+                )
+            }
+        },
+        None => node("–", Tone::Dim, "remote", "no service".into(), Tone::Dim),
+    };
+    nodes.push(remote_node);
+    // 3. End-to-end reachability.
+    let (text, tone) = net_reach_cell(state);
+    let (glyph, glyph_tone) = reach_glyph_for(&text, tone);
+    nodes.push(node(
+        glyph,
+        glyph_tone,
+        "reach",
+        text,
+        if tone == Tone::Dim { Tone::Dim } else { tone },
+    ));
+    nodes
+}
+
+fn magpie_chain_nodes(h: &Host, cfg: &Config) -> Vec<Vec<Seg>> {
+    let state = h.magpie.as_ref();
+    let local = state.map(|s| &s.local);
+    let mut nodes = Vec::new();
+    nodes.push(match local {
+        None => node("–", Tone::Dim, "local", "no service".into(), Tone::Dim),
+        Some(l) if l.status == LocalStatus::Running => {
+            let (text, tone) = match &l.forward {
+                Some(f) => (
+                    format!("running · tunnel {}→{}", f.port, f.upstream),
+                    Tone::Plain,
+                ),
+                None => ("running · no -R tunnel".into(), Tone::Yellow),
+            };
+            let glyph_tone = if tone == Tone::Yellow {
+                Tone::Yellow
+            } else {
+                Tone::Green
+            };
+            node(
+                if tone == Tone::Yellow { "!" } else { "✓" },
+                glyph_tone,
+                "local",
+                text,
+                tone,
+            )
+        }
+        Some(l) if l.crash_looping() => node(
+            "✗",
+            Tone::Red,
+            "local",
+            format!("retrying · last exit {}", l.last_exit.unwrap_or(1)),
+            Tone::Red,
+        ),
+        Some(_) => node("off", Tone::Yellow, "local", "stopped".into(), Tone::Yellow),
+    });
+    let remote_node = match state {
+        Some(st) => match &st.remote.last {
+            None => node("?", Tone::Dim, "remote", "unchecked".into(), Tone::Dim),
+            Some(p) if p.ssh_error.is_some() => {
+                node("✗", Tone::Red, "remote", "ssh failed".into(), Tone::Red)
+            }
+            Some(p) => {
+                let (cfg_cell, cfg_tone) = net_magpie_config_cell(state);
+                let (prov, prov_tone) = net_magpie_provider_cell(p);
+                let (listen, listen_tone) =
+                    net_magpie_listen_cell(state, &cfg.local.magpie, &h.alias);
+                let warn = cfg_tone == Tone::Yellow
+                    || cfg_tone == Tone::Red
+                    || prov_tone == Tone::Yellow
+                    || prov_tone == Tone::Red
+                    || listen_tone == Tone::Yellow;
+                let ready = p.remote_ready() && !warn;
+                let (glyph, tone) = if warn {
+                    ("!", Tone::Yellow)
+                } else if ready {
+                    ("✓", Tone::Green)
+                } else {
+                    ("?", Tone::Dim)
+                };
+                node(
+                    glyph,
+                    tone,
+                    "remote",
+                    format!("magpie {cfg_cell} · {prov} · listen {listen}"),
+                    if warn { Tone::Yellow } else { Tone::Plain },
+                )
+            }
+        },
+        None => node("–", Tone::Dim, "remote", "no service".into(), Tone::Dim),
+    };
+    nodes.push(remote_node);
+    let (text, tone) = net_magpie_reach_cell(state);
+    let (glyph, glyph_tone) = reach_glyph_for(&text, tone);
+    nodes.push(node(
+        glyph,
+        glyph_tone,
+        "reach",
+        text,
+        if tone == Tone::Dim { Tone::Dim } else { tone },
+    ));
+    nodes
 }
 
 /// Detailed net view with an optional selected channel card. Each visible host
@@ -2822,8 +3575,6 @@ fn build_net_view_inner(
     show_identity: bool,
     show_local: bool,
 ) -> NetView {
-    let proxy_settings = &cfg.local.proxy;
-    let magpie_settings = &cfg.local.magpie;
     let visible: Vec<&Host> = hosts
         .iter()
         .filter(|h| host_visible(h, &cfg.filter, &cfg.exclude))
@@ -2832,232 +3583,66 @@ fn build_net_view_inner(
     let selected = selected.filter(|i| *i < total_rows);
     let mut lines = Vec::new();
     let mut selected_span = None;
-    const CHANNEL_W: usize = 10;
-    const SERVICE_W: usize = 7;
-    const TUNNEL_W: usize = 21;
-    const REMOTE_W: usize = 16;
-    const LISTEN_W: usize = 16;
-    const REACH_W: usize = 19;
-    const CHECKED_W: usize = 8;
-    const GUTTER: usize = 2;
-    let needed = GUTTER
-        + CHANNEL_W
-        + 1
-        + SERVICE_W
-        + 1
-        + TUNNEL_W
-        + 1
-        + REMOTE_W
-        + 1
-        + LISTEN_W
-        + 1
-        + REACH_W
-        + 1
-        + CHECKED_W;
+    const CHANNEL_W: usize = 7;
 
+    if show_identity && !visible.is_empty() {
+        lines.push(section_heading("network tunnels", width));
+        lines.push(StyledLine::new());
+    }
     if show_local && !visible.is_empty() {
-        lines.push(net_local_gateways_line(cfg));
+        let mut local = net_local_gateways_line(cfg);
+        clip_to_width(&mut local, width);
+        lines.push(local);
     }
 
-    if width >= needed && !visible.is_empty() {
-        let mut hdr = StyledLine::new();
-        hdr.push_raw(" ".repeat(GUTTER));
-        let cols = [
-            ("CHANNEL", CHANNEL_W),
-            ("SERVICE", SERVICE_W),
-            ("TUNNEL", TUNNEL_W),
-            ("REMOTE", REMOTE_W),
-            ("LISTEN", LISTEN_W),
-            ("REACH", REACH_W),
-            ("CHECKED", CHECKED_W),
-        ];
-        for (i, (text, w)) in cols.iter().enumerate() {
-            if i > 0 {
-                hdr.push_raw(" ");
-            }
-            net_cell(&mut hdr, text, *w, Tone::Accent);
-        }
-        lines.push(hdr);
-
+    if !visible.is_empty() {
         for (vi, h) in visible.iter().enumerate() {
             if vi > 0 {
                 lines.push(StyledLine::new());
             }
             if show_identity {
-                lines.push(net_host_heading(h));
-            }
-            for channel in NetChannel::ALL {
-                let row_idx = vi * NetChannel::ALL.len() + channel.index();
-                let start = lines.len();
-                let spec = net_row_spec(h, channel, cfg);
-                let mut row = StyledLine::new();
-                row.push_raw(" ".repeat(GUTTER));
-                net_channel_cell(&mut row, channel, spec.health, CHANNEL_W);
-                row.push_raw(" ");
-                net_cell(&mut row, &spec.service.0, SERVICE_W, spec.service.1);
-                if spec.has_service {
-                    row.push_raw(" ");
-                    net_tunnel_cell(&mut row, spec.tunnel_local, TUNNEL_W);
-                    row.push_raw(" ");
-                    net_cell(&mut row, &spec.remote.0, REMOTE_W, spec.remote.1);
-                    row.push_raw(" ");
-                    net_cell(&mut row, &spec.listen.0, LISTEN_W, spec.listen.1);
-                    row.push_raw(" ");
-                    net_cell(&mut row, &spec.reach.0, REACH_W, spec.reach.1);
-                    row.push_raw(" ");
-                    net_cell(&mut row, spec.checked, CHECKED_W, Tone::Dim);
-                }
-                lines.push(row);
-                match channel {
-                    NetChannel::Proxy => {
-                        if let Some(st) = h.proxy.as_ref() {
-                            net_notes(st, proxy_settings, width, &mut lines);
-                        }
-                    }
-                    NetChannel::Magpie => {
-                        if let Some(st) = h.magpie.as_ref() {
-                            net_magpie_notes(st, magpie_settings, &h.alias, width, &mut lines);
-                        }
-                    }
-                }
-                if selected == Some(row_idx) {
-                    for line in &mut lines[start..] {
-                        if !line.segs.is_empty() {
-                            set_highlight(line, true);
-                        }
-                    }
-                    selected_span = Some((start, lines.len()));
-                }
-            }
-        }
-    } else if !visible.is_empty() {
-        for (vi, h) in visible.iter().enumerate() {
-            if vi > 0 {
-                lines.push(StyledLine::new());
-            }
-            if show_identity {
-                lines.push(net_host_heading(h));
+                lines.push(net_host_heading(h, cfg, width));
             }
             for channel in NetChannel::ALL {
                 let row_idx = vi * NetChannel::ALL.len() + channel.index();
                 let start = lines.len();
                 let health = net_channel_health(h, channel, cfg);
-                let (svc, svc_tone, pid) = match channel {
-                    NetChannel::Proxy => {
-                        let local = h.proxy.as_ref().map(|s| &s.local);
-                        let (svc, tone) = net_service_cell(local);
-                        (svc, tone, local.and_then(|l| l.pid))
-                    }
-                    NetChannel::Magpie => {
-                        let local = h.magpie.as_ref().map(|s| &s.local);
-                        let (svc, tone) = net_service_cell(local);
-                        (svc, tone, local.and_then(|l| l.pid))
-                    }
+                let mut prefix = StyledLine::new();
+                prefix.push_raw("  ");
+                net_channel_cell(&mut prefix, channel, health, CHANNEL_W);
+                prefix.push(Seg::new("  ", Tone::Faint));
+                let nodes = match channel {
+                    NetChannel::Proxy => proxy_chain_nodes(h, cfg),
+                    NetChannel::Magpie => magpie_chain_nodes(h, cfg),
                 };
-                let mut title = StyledLine::new();
-                title.push_raw("  ");
-                title.push(Seg::new(channel.label(), Tone::Bold));
-                title.push(Seg::new(" ", Tone::Plain));
-                title.push(Seg::new(health.glyph(), proxy_tone(health)));
-                title.push(Seg::new("  ", Tone::Plain));
-                title.push(Seg::new(svc, svc_tone));
-                if let Some(pid) = pid {
-                    title.push(Seg::new(format!("  pid {pid}"), Tone::Dim));
+                lines.extend(chain_line(prefix.segs, nodes, width));
+
+                let checked_at = match channel {
+                    NetChannel::Proxy => h
+                        .proxy
+                        .as_ref()
+                        .and_then(|s| s.remote.checked_at.as_deref()),
+                    NetChannel::Magpie => h
+                        .magpie
+                        .as_ref()
+                        .and_then(|s| s.remote.checked_at.as_deref()),
+                };
+                if let Some((age, tone)) = crate::status::checked_ago(checked_at, 600) {
+                    let mut meta = StyledLine::new();
+                    meta.push(Seg::new("    ", Tone::Dim));
+                    meta.push(Seg::new(age, tone));
+                    lines.push(meta);
                 }
-                lines.push(title);
 
                 match channel {
                     NetChannel::Proxy => {
                         if let Some(st) = h.proxy.as_ref() {
-                            let local = &st.local;
-                            if local.status != LocalStatus::Missing || local.parse_error.is_some() {
-                                if let Some(f) = &local.forward {
-                                    let mut l = StyledLine::new();
-                                    l.push_raw("    ");
-                                    l.push(Seg::new("tunnel ", Tone::Dim));
-                                    l.push(Seg::new(f.port.to_string(), Tone::Bold));
-                                    l.push(Seg::new(format!("→{}", f.upstream), Tone::Dim));
-                                    lines.push(l);
-                                }
-                            }
-                            if local.status != LocalStatus::Missing
-                                && (st.remote.last.is_some() || st.remote.checking)
-                            {
-                                let (env, env_tone) = net_env_cell(Some(st));
-                                let (listen, listen_tone) = net_listen_cell(Some(st));
-                                let (reach, reach_tone) = net_reach_cell(Some(st));
-                                let mut fields: Vec<Vec<Seg>> = vec![
-                                    vec![Seg::new("env ", Tone::Dim), Seg::new(env, env_tone)],
-                                    vec![
-                                        Seg::new("listen ", Tone::Dim),
-                                        Seg::new(listen, listen_tone),
-                                    ],
-                                    vec![
-                                        Seg::new("reach ", Tone::Dim),
-                                        Seg::new(reach, reach_tone),
-                                    ],
-                                ];
-                                if let Some(at) = &st.remote.checked_at {
-                                    fields.push(vec![
-                                        Seg::new("checked ", Tone::Dim),
-                                        Seg::new(at.clone(), Tone::Dim),
-                                    ]);
-                                }
-                                lines.extend(wrap_net_fields(fields, width));
-                            }
-                            net_notes(st, proxy_settings, width, &mut lines);
+                            net_notes(st, &cfg.local.proxy, width, &mut lines);
                         }
                     }
                     NetChannel::Magpie => {
                         if let Some(st) = h.magpie.as_ref() {
-                            let local = &st.local;
-                            if local.status != LocalStatus::Missing || local.parse_error.is_some() {
-                                if let Some(f) = &local.forward {
-                                    let mut l = StyledLine::new();
-                                    l.push_raw("    ");
-                                    l.push(Seg::new("tunnel ", Tone::Dim));
-                                    l.push(Seg::new(f.port.to_string(), Tone::Bold));
-                                    l.push(Seg::new(format!("→{}", f.upstream), Tone::Dim));
-                                    lines.push(l);
-                                }
-                            }
-                            if local.status != LocalStatus::Missing
-                                && (st.remote.last.is_some() || st.remote.checking)
-                            {
-                                let (cfg_cell, cfg_tone) = net_magpie_config_cell(Some(st));
-                                let mut fields: Vec<Vec<Seg>> = vec![vec![
-                                    Seg::new("remote ", Tone::Dim),
-                                    Seg::new(cfg_cell, cfg_tone),
-                                ]];
-                                if let Some(probe) = &st.remote.last {
-                                    if probe.ssh_error.is_none() {
-                                        let (prov, prov_tone) = net_magpie_provider_cell(probe);
-                                        fields.push(vec![
-                                            Seg::new("provider ", Tone::Dim),
-                                            Seg::new(prov, prov_tone),
-                                        ]);
-                                    }
-                                }
-                                let (listen, listen_tone) =
-                                    net_magpie_listen_cell(Some(st), magpie_settings, &h.alias);
-                                fields.push(vec![
-                                    Seg::new("listen ", Tone::Dim),
-                                    Seg::new(listen, listen_tone),
-                                ]);
-                                let (reach, reach_tone) = net_magpie_reach_cell(Some(st));
-                                fields.push(vec![
-                                    Seg::new("reach ", Tone::Dim),
-                                    Seg::new(reach, reach_tone),
-                                ]);
-                                if let Some(at) = &st.remote.checked_at {
-                                    fields.push(vec![
-                                        Seg::new("checked ", Tone::Dim),
-                                        Seg::new(at.clone(), Tone::Dim),
-                                    ]);
-                                }
-                                lines.extend(wrap_net_fields(fields, width));
-                            }
-                            net_magpie_notes(st, magpie_settings, &h.alias, width, &mut lines);
+                            net_magpie_notes(st, &cfg.local.magpie, &h.alias, width, &mut lines);
                         }
                     }
                 }
@@ -3108,10 +3693,13 @@ pub fn build(
             build_all(hosts, cfg, roles, width, sort_free, stable, total_mib)
         }
         crate::model::View::Gpu => {
-            build_gpu(hosts, cfg, roles, width, sort_free, stable, total_mib)
+            if cfg.free_rank {
+                build_free(hosts, cfg, width, stable, total_mib)
+            } else {
+                build_gpu(hosts, cfg, roles, width, sort_free, stable, total_mib)
+            }
         }
         crate::model::View::Data => build_data(hosts, cfg, roles, width),
-        crate::model::View::Free => build_free(hosts, cfg, width, stable, total_mib),
         crate::model::View::Net => build_net(hosts, cfg, width),
         crate::model::View::Agent => crate::agent_ui::build_agent(hosts, cfg, width),
     };
@@ -3145,37 +3733,109 @@ pub fn build(
 
 /// Compact explanation of the two bar colour scales, shown as a second footer
 /// line (and after one-shot output) instead of a STATE column on every row.
-pub fn color_legend() -> StyledLine {
+/// Width-aware colour legend. The full version names both states and numbers;
+/// the compact version is used on 80-119 column terminals.
+pub fn color_legend_for(width: usize) -> StyledLine {
     let mut l = StyledLine::new();
     l.push(Seg::new("legend  ", Tone::Dim));
-    l.push(Seg::new("util busy", Tone::Dim));
-    l.push(Seg::new(" <10%", Tone::Green));
-    l.push(Seg::new(" 10-75%", Tone::Yellow));
-    l.push(Seg::new(" >75%", Tone::Red));
-    l.push(Seg::new("   ·   ", Tone::Faint));
-    l.push(Seg::new("vram used", Tone::Dim));
-    l.push(Seg::new(" <80%", Tone::Green));
-    l.push(Seg::new(" 80-90%", Tone::Yellow));
-    l.push(Seg::new(" >90%", Tone::Red));
+    l.push(Seg::new("util", Tone::Accent));
+    l.push(Seg::new("  ", Tone::Faint));
+    l.push(Seg::new("●", Tone::Green));
+    l.push(Seg::new(" idle <10%  ", Tone::Dim));
+    l.push(Seg::new("●", Tone::Yellow));
+    l.push(Seg::new(" active 10-75%  ", Tone::Dim));
+    l.push(Seg::new("●", Tone::Red));
+    l.push(Seg::new(" busy >75%", Tone::Dim));
+    l.push(Seg::new("   │   ", Tone::Faint));
+    l.push(Seg::new("vram", Tone::Accent));
+    l.push(Seg::new("  ", Tone::Faint));
+    l.push(Seg::new("●", Tone::Green));
+    l.push(Seg::new(" roomy <80%  ", Tone::Dim));
+    l.push(Seg::new("●", Tone::Yellow));
+    l.push(Seg::new(
+        if width >= 100 {
+            " tight 80-89%  "
+        } else {
+            " 80-89%  "
+        },
+        Tone::Dim,
+    ));
+    l.push(Seg::new("●", Tone::Red));
+    l.push(Seg::new(
+        if width >= 100 {
+            " full ≥90%"
+        } else {
+            " ≥90%"
+        },
+        Tone::Dim,
+    ));
+    if width < 130 {
+        // Compact variants drop the repeated explanatory words first.
+        l = StyledLine::new();
+        l.push(Seg::new("legend  ", Tone::Dim));
+        l.push(Seg::new("util", Tone::Accent));
+        l.push(Seg::new(" ●", Tone::Green));
+        l.push(Seg::new("<10%", Tone::Dim));
+        l.push(Seg::new(" ●", Tone::Yellow));
+        l.push(Seg::new("10-75%", Tone::Dim));
+        l.push(Seg::new(" ●", Tone::Red));
+        l.push(Seg::new(">75%", Tone::Dim));
+        l.push(Seg::new("   │   ", Tone::Faint));
+        l.push(Seg::new("vram", Tone::Accent));
+        l.push(Seg::new(" ●", Tone::Green));
+        l.push(Seg::new("<80%", Tone::Dim));
+        l.push(Seg::new(" ●", Tone::Yellow));
+        l.push(Seg::new("80-89%", Tone::Dim));
+        l.push(Seg::new(" ●", Tone::Red));
+        l.push(Seg::new("≥90%", Tone::Dim));
+    }
+    l
+}
+
+/// Disk thresholds share the warning palette but deserve their own legend in
+/// the storage-heavy views.
+pub fn disk_legend() -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("legend  ", Tone::Dim));
+    l.push(Seg::new("disk", Tone::Accent));
+    l.push(Seg::new("  ", Tone::Faint));
+    l.push(Seg::new("●", Tone::Green));
+    l.push(Seg::new(" ok <80%  ", Tone::Dim));
+    l.push(Seg::new("●", Tone::Yellow));
+    l.push(Seg::new(" warn 80-89%  ", Tone::Dim));
+    l.push(Seg::new("●", Tone::Red));
+    l.push(Seg::new(" critical ≥90%", Tone::Dim));
     l
 }
 
 /// Meaning of the detailed `net` statuses (shared by both channels).
-pub fn proxy_legend() -> StyledLine {
+/// Width-aware network legend: the compact form fits an 80-column terminal
+/// without clipping the last state.
+pub fn proxy_legend_for(width: usize) -> StyledLine {
     let mut l = StyledLine::new();
     l.push(Seg::new("legend  ", Tone::Dim));
     l.push(Seg::new("✓", Tone::Green));
     l.push(Seg::new(" usable  ", Tone::Dim));
     l.push(Seg::new("!", Tone::Yellow));
-    l.push(Seg::new(" warning / partial  ", Tone::Dim));
+    l.push(Seg::new(
+        if width >= 100 {
+            " warning / partial  "
+        } else {
+            " warn  "
+        },
+        Tone::Dim,
+    ));
     l.push(Seg::new("✗", Tone::Red));
     l.push(Seg::new(" failed  ", Tone::Dim));
     l.push(Seg::new("?", Tone::Dim));
     l.push(Seg::new(" unchecked  ", Tone::Dim));
-    l.push(Seg::new("off", Tone::Dim));
-    l.push(Seg::new(" stopped  ", Tone::Dim));
-    l.push(Seg::new("–", Tone::Dim));
-    l.push(Seg::new(" no service", Tone::Dim));
+    l.push(Seg::new("…", Tone::Dim));
+    l.push(Seg::new(" checking  ", Tone::Dim));
+    l.push(Seg::new("off", Tone::Yellow));
+    l.push(Seg::new(" stopped", Tone::Dim));
+    if width >= 100 {
+        l.push(Seg::new("  – no service", Tone::Dim));
+    }
     l
 }
 
@@ -3230,6 +3890,134 @@ mod tests {
     }
 
     #[test]
+    fn seg_text_is_normalized_to_one_terminal_row() {
+        let seg = Seg::new("a\nb\tc\rd", Tone::Plain);
+        assert_eq!(seg.text, "a b    c d");
+    }
+
+    #[test]
+    fn wrap_note_splits_unbroken_tokens() {
+        let token = "x".repeat(120);
+        let lines = wrap_note("  err ", "      ", &token, 30, Tone::Red);
+        assert!(
+            lines.len() > 1,
+            "{:?}",
+            lines.iter().map(text).collect::<Vec<_>>()
+        );
+        for line in &lines {
+            assert!(line_width(line) <= 30, "{:?}", text(line));
+        }
+        assert!(text(&lines[0]).starts_with("  err "));
+    }
+
+    #[test]
+    fn fleet_prints_one_card_header_for_all_hosts() {
+        let h1 = host("a", &[40960]);
+        let h2 = host("b", &[40960]);
+        let cfg = Config::default();
+        let roles = crate::model::Roles::load(std::path::Path::new("/nonexistent"));
+        let lines = build_all(&[h1, h2], &cfg, &roles, 140, false, &HashSet::new(), 0);
+        let headers = lines
+            .iter()
+            .filter(|l| {
+                let t = text(l);
+                t.contains("MODEL") && t.contains("FREE") && t.contains("UTIL")
+            })
+            .count();
+        assert_eq!(headers, 1, "{}", lines.iter().map(text).collect::<String>());
+    }
+
+    #[test]
+    fn data_view_lists_shared_mounts_once() {
+        let mut h1 = host("a", &[]);
+        let mut h2 = host("b", &[]);
+        for h in [&mut h1, &mut h2] {
+            h.fs = vec![
+                crate::model::Fs {
+                    mount: "/".into(),
+                    size: 1000,
+                    used: 500,
+                    avail: 500,
+                    ..Default::default()
+                },
+                crate::model::Fs {
+                    mount: "/nas0".into(),
+                    fstype: "nfs4".into(),
+                    size: 100_000,
+                    used: 90_000,
+                    avail: 10_000,
+                    ..Default::default()
+                },
+            ];
+        }
+        let cfg = Config::default();
+        let roles = crate::model::Roles::load(std::path::Path::new("/nonexistent"));
+        let lines = build_data(&[h1, h2], &cfg, &roles, 120);
+        let rendered: String = lines.iter().map(|l| format!("{}\n", text(l))).collect();
+        assert_eq!(rendered.matches("/nas0").count(), 1, "{rendered}");
+        assert!(rendered.contains("SHARED STORAGE"), "{rendered}");
+        assert!(rendered.contains("HOST STORAGE"), "{rendered}");
+    }
+
+    #[test]
+    fn narrow_data_view_keeps_the_decision_columns() {
+        let mut h = host("alpha", &[]);
+        h.fs = vec![crate::model::Fs {
+            mount: "/very/long/project/data".into(),
+            fstype: "ext4".into(),
+            size: 100_000,
+            used: 91_000,
+            avail: 9_000,
+            ..Default::default()
+        }];
+        let cfg = Config::default();
+        let roles = crate::model::Roles::load(std::path::Path::new("/nonexistent"));
+        let lines = build_data(&[h], &cfg, &roles, 60);
+        let rendered: String = lines.iter().map(|l| format!("{}\n", text(l))).collect();
+        assert!(rendered.contains("HOST"), "{rendered}");
+        assert!(rendered.contains("FREE"), "{rendered}");
+        assert!(rendered.contains("USE"), "{rendered}");
+        assert!(!rendered.contains("TYPE"), "{rendered}");
+        for line in &lines {
+            assert!(
+                line_width(line) <= 60,
+                "{}: {:?}",
+                line_width(line),
+                text(line)
+            );
+        }
+    }
+
+    #[test]
+    fn process_rows_fit_the_requested_width() {
+        let mut h = host("alpha", &[40960]);
+        h.procs = vec![crate::model::Proc {
+            pid: 1234567,
+            user: "alice".into(),
+            mem: 30_000,
+            cmd: "/opt/conda/envs/a-very-long-environment-name/bin/python3 -m train".into(),
+            gpu: 0,
+            container_id: "-".into(),
+            container: "train-a".into(),
+            runtime_secs: 60,
+        }];
+        let cfg = Config {
+            procs: true,
+            ..Default::default()
+        };
+        let roles = crate::model::Roles::load(std::path::Path::new("/nonexistent"));
+        let lines = build_gpu(&[h], &cfg, &roles, 60, false, &HashSet::new(), 0);
+        for line in &lines {
+            assert!(
+                line_width(line) <= 60,
+                "{}: {:?}",
+                line_width(line),
+                text(line)
+            );
+        }
+    }
+
+    #[test]
     fn stable_card_marker_is_a_shape_cue_without_moving_columns() {
         let h = host("h", &[40960]);
         let mut line = card_line(&h.gpus[0], 140);
@@ -3243,7 +4031,7 @@ mod tests {
     }
 
     #[test]
-    fn top_proc_line_names_the_container_on_each_card() {
+    fn top_proc_lines_roll_up_by_container_and_cap_at_two() {
         let mut h = host("h", &[40960, 40960]);
         h.procs = vec![
             crate::model::Proc {
@@ -3255,6 +4043,7 @@ mod tests {
                 container_id: "f8a0d5bc53bd474dc0d68eaf3813e9829396653ec02afb9609a1b21c6e695be2"
                     .into(),
                 container: "train-a".into(),
+                runtime_secs: 600,
             },
             crate::model::Proc {
                 pid: 102,
@@ -3264,6 +4053,7 @@ mod tests {
                 gpu: 0,
                 container_id: "-".into(),
                 container: "-".into(),
+                runtime_secs: 30,
             },
             crate::model::Proc {
                 pid: 103,
@@ -3273,6 +4063,7 @@ mod tests {
                 gpu: 1,
                 container_id: "-".into(),
                 container: "-".into(),
+                runtime_secs: 90,
             },
             crate::model::Proc {
                 pid: 104,
@@ -3282,37 +4073,42 @@ mod tests {
                 gpu: 1,
                 container_id: "-".into(),
                 container: "-".into(),
+                runtime_secs: 9_000,
             },
         ];
-        let line0 = top_proc_line(&h, 0, 140).expect("card 0 owner");
-        let card0 = text(&line0);
+        let lines0 = top_proc_lines(&h, 0, 140);
+        assert_eq!(lines0.len(), 2, "two groups, two lines");
+        let card0 = text(&lines0[0]);
         assert!(card0.contains("container train-a"), "{card0}");
-        assert!(
-            card0.contains("pid 101") && card0.contains("+1 more"),
-            "{card0}"
-        );
+        assert!(card0.contains("pid 101"), "{card0}");
+        assert!(!card0.contains("more"), "{card0}");
         // Owner is secondary: body weight, with only the kind word dim.
         assert!(
-            line0
+            lines0[0]
                 .segs
                 .iter()
                 .any(|s| s.text == "train-a" && s.tone == Tone::Plain),
-            "{line0:?}"
+            "{:?}",
+            lines0[0]
         );
         assert!(
-            line0
+            lines0[0]
                 .segs
                 .iter()
                 .any(|s| s.text == "container " && s.tone == Tone::Dim),
-            "{line0:?}"
+            "{:?}",
+            lines0[0]
         );
-        let card1 = text(&top_proc_line(&h, 1, 140).expect("card 1 owner"));
+        assert!(text(&lines0[1]).contains("pid 102"), "{:?}", lines0[1]);
+        let lines1 = top_proc_lines(&h, 1, 140);
+        assert_eq!(lines1.len(), 1);
+        let card1 = text(&lines1[0]);
         assert!(
             card1.contains("user alice") && card1.contains("pid 103"),
             "{card1}"
         );
         assert!(!card1.contains("Xorg"), "{card1}");
-        assert!(top_proc_line(&h, 2, 140).is_none());
+        assert!(top_proc_lines(&h, 2, 140).is_empty());
     }
 
     #[test]
@@ -3348,9 +4144,10 @@ mod tests {
     }
 
     #[test]
-    fn full_cards_are_not_called_idle_and_rank_below_usable_ones() {
-        // Compute-idle but almost no VRAM: must not read as a usable idle card.
-        let mut full = host("full", &[4096]);
+    fn idle_state_is_utilization_only_even_when_vram_is_full() {
+        // "idle" is the utilization signal alone. A nearly-full card is still
+        // idle here; its free figure and memory bar carry the capacity fact.
+        let mut full = host("packed", &[4096]);
         full.gpus[0].util = 0;
         let mut roomy = host("roomy", &[40960]);
         roomy.gpus[0].util = 95;
@@ -3363,18 +4160,16 @@ mod tests {
             "{rows:?}"
         );
         assert!(
-            rows[3].contains("  full") && rows[3].contains("full"),
+            rows[3].contains("  packed") && rows[3].contains("idle"),
             "{rows:?}"
         );
-        assert!(!rows[3].contains("idle"), "{rows:?}");
+        // The word "full" is never used as a state; capacity is a number.
+        assert!(!rows[3].contains(" full "), "{rows:?}");
 
         let mut card = host("x", &[4096]);
         card.gpus[0].util = 0;
-        // The all/gpu table keeps its rows word-free; STATE lives only in the
-        // free ranking, and colour meaning is explained in the footer legend.
         let line = text(&card_line(&card.gpus[0], 140));
         assert!(!line.contains("full"), "{line}");
-        assert!(!line.contains("idle"), "{line}");
     }
 
     #[test]
@@ -3501,10 +4296,14 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("busy-b")));
 
         cfg.filter = Some("zzz".into());
+        let mut rank_cfg = cfg.clone();
+        rank_cfg.free_rank = true;
+        rank_cfg.filter = Some("zzz".into());
+        cfg.filter = Some("zzz".into());
         let rows: Vec<String> = build(
-            crate::model::View::Free,
+            crate::model::View::Gpu,
             &hosts,
-            &cfg,
+            &rank_cfg,
             &crate::model::Roles::load(std::path::Path::new("/nonexistent")),
             140,
             false,
@@ -3629,6 +4428,8 @@ mod tests {
             stderr: None,
             parse_error: None,
             last_error: None,
+            last_exit: None,
+            owner_helper: false,
         }
     }
 
@@ -3652,9 +4453,17 @@ mod tests {
         st
     }
 
-    fn proxy_badge(line: &StyledLine) -> Option<(String, Tone)> {
-        let i = line.segs.iter().position(|s| s.text == " · proxy ")?;
-        line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone))
+    fn proxy_badge(lines: &[StyledLine]) -> Option<(String, Tone)> {
+        for line in lines {
+            if let Some(i) = line
+                .segs
+                .iter()
+                .position(|s| matches!(s.text.as_str(), "proxy " | " · proxy "))
+            {
+                return line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone));
+            }
+        }
+        None
     }
 
     #[test]
@@ -3670,11 +4479,8 @@ mod tests {
                 ..Default::default()
             });
             h.proxy = state;
-            let line = host_heading(&h, &cfg, &roles, false, 200, 0)
-                .into_iter()
-                .next()
-                .unwrap();
-            let shown = text(&line);
+            let lines = host_heading(&h, &cfg, &roles, false, 200, 0);
+            let shown = lines.iter().map(text).collect::<Vec<_>>().join("\n");
             assert!(
                 shown.find("idle").unwrap() < shown.find("proxy").unwrap(),
                 "{shown}"
@@ -3683,7 +4489,7 @@ mod tests {
                 shown.find("proxy").unwrap() < shown.find("alpha.example").unwrap(),
                 "{shown}"
             );
-            proxy_badge(&line).unwrap()
+            proxy_badge(&lines).unwrap()
         };
 
         assert_eq!(build(Some(proxy_ok("alpha"))), ("✓".into(), Tone::Green));
@@ -3739,12 +4545,18 @@ mod tests {
         );
         assert!(
             wide.lines().any(|l| {
-                l.contains("proxy ✓") && l.contains("stopped") && l.contains("ok 204 14ms")
+                l.contains("proxy ✓")
+                    && l.contains("off local stopped")
+                    && l.contains("ok 204 14ms")
             }),
             "{wide}"
         );
         assert!(
             wide.contains("! last launch error: remote port forwarding failed"),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("hint: the remote port may still be held"),
             "{wide}"
         );
 
@@ -3753,7 +4565,8 @@ mod tests {
             .map(text)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(narrow.contains("proxy ✓  stopped"), "{narrow}");
+        assert!(narrow.contains("proxy ✓"), "{narrow}");
+        assert!(narrow.contains("off local stopped"), "{narrow}");
         assert!(narrow.contains("reach ok 204 14ms"), "{narrow}");
         assert!(narrow.contains("checked 12:00:00"), "{narrow}");
     }
@@ -3792,7 +4605,7 @@ mod tests {
         let rows: Vec<String> = lines.iter().map(text).collect();
         let joined = rows.join("\n");
         assert!(
-            joined.contains("CHANNEL") && joined.contains("SERVICE") && joined.contains("REACH"),
+            joined.contains("proxy ✓") && joined.contains("magpie –") && joined.contains(" → "),
             "{joined}"
         );
         for alias in [
@@ -3809,21 +4622,22 @@ mod tests {
 {joined}"
             );
         }
-        assert!(joined.contains("27894→127.0.0.1:7897"), "{joined}");
+        assert!(joined.contains("tunnel 27894→127.0.0.1:7897"), "{joined}");
         assert!(
             joined.contains("ok 204 14ms") && joined.contains("12:00:00"),
             "{joined}"
         );
-        assert!(joined.contains("0.0.0.0:27894"), "{joined}");
+        assert!(joined.contains("listen 0.0.0.0:27894"), "{joined}");
         assert!(
             joined.contains("! listener exposed on 0.0.0.0:27894"),
             "{joined}"
         );
-        assert!(joined.contains("timeout"), "{joined}");
-        assert!(joined.contains("stopped"), "{joined}");
-        assert!(joined.contains("none"), "{joined}");
+        assert!(joined.contains("reach timeout"), "{joined}");
+        assert!(joined.contains("off local stopped"), "{joined}");
+        assert!(joined.contains("? remote unchecked"), "{joined}");
 
-        // Narrow terminals fall back to a readable per-host block.
+        // The chain wraps at arrow boundaries on narrow terminals instead of
+        // dropping fields or switching to a different table.
         let narrow: Vec<String> = build_net(&hosts, &cfg, 60).iter().map(text).collect();
         let narrow = narrow.join("\n");
         assert!(
@@ -3833,9 +4647,11 @@ mod tests {
         assert!(narrow.contains("proxy !"), "{narrow}");
         assert!(narrow.contains("proxy off"), "{narrow}");
         assert!(narrow.contains("proxy –"), "{narrow}");
-        assert!(narrow.contains("proxy ✓  running  pid 42"), "{narrow}");
-        assert!(narrow.contains("tunnel 27894→127.0.0.1:7897"), "{narrow}");
-        assert!(narrow.contains("env :27894"), "{narrow}");
+        assert!(
+            narrow.contains("local running · tunnel 27894→127.0.0.1:7897"),
+            "{narrow}"
+        );
+        assert!(narrow.contains("remote env :27894"), "{narrow}");
         assert!(narrow.contains("listen 127.0.0.1:27894"), "{narrow}");
         assert!(narrow.contains("reach ok 204 14ms"), "{narrow}");
         assert!(narrow.contains("checked 12:00:00"), "{narrow}");
@@ -3882,18 +4698,12 @@ mod tests {
 
         let view = build_net_view(&[a.clone(), b.clone()], &cfg, 140, Some(0));
         let (start, end) = view.selected.unwrap();
-        assert!(end > start + 1, "expected row plus warning note");
+        assert!(end > start + 1, "expected chain plus warning note");
+        assert!(text(&view.lines[start]).starts_with("▸ "));
         for line in &view.lines[start..end] {
             assert!(line.highlight, "{:?}", text(line));
-            assert!(text(line).starts_with("▸ "), "{:?}", text(line));
         }
-        assert!(view.lines[0].segs.iter().any(|s| s.text.contains("local")));
-        let header = view
-            .lines
-            .iter()
-            .find(|l| l.segs.iter().any(|s| s.text.contains("CHANNEL")))
-            .expect("table header");
-        assert!(!header.highlight);
+        assert!(view.lines.iter().any(|l| text(l).contains("local  proxy")));
         let heading = view
             .lines
             .iter()
@@ -3907,9 +4717,9 @@ mod tests {
         let narrow = build_net_view(&[a, b], &cfg, 60, Some(2));
         let (start, end) = narrow.selected.unwrap();
         assert!(end > start);
+        assert!(text(&narrow.lines[start]).starts_with("▸ "));
         for line in &narrow.lines[start..end] {
             assert!(line.highlight, "{:?}", text(line));
-            assert!(text(line).starts_with("▸ "), "{:?}", text(line));
         }
     }
 
@@ -3931,6 +4741,8 @@ mod tests {
             stderr: None,
             parse_error: None,
             last_error: None,
+            last_exit: None,
+            owner_helper: false,
         }
     }
 
@@ -3959,9 +4771,17 @@ mod tests {
         st
     }
 
-    fn magpie_badge(line: &StyledLine) -> Option<(String, Tone)> {
-        let i = line.segs.iter().position(|s| s.text == " · magpie ")?;
-        line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone))
+    fn magpie_badge(lines: &[StyledLine]) -> Option<(String, Tone)> {
+        for line in lines {
+            if let Some(i) = line
+                .segs
+                .iter()
+                .position(|s| matches!(s.text.as_str(), "magpie " | " · magpie "))
+            {
+                return line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone));
+            }
+        }
+        None
     }
 
     #[test]
@@ -3978,11 +4798,8 @@ mod tests {
             });
             h.proxy = Some(proxy_ok("alpha"));
             h.magpie = state;
-            let line = host_heading(&h, &cfg, &roles, false, 200, 0)
-                .into_iter()
-                .next()
-                .unwrap();
-            let shown = text(&line);
+            let lines = host_heading(&h, &cfg, &roles, false, 200, 0);
+            let shown = lines.iter().map(text).collect::<Vec<_>>().join("\n");
             assert!(
                 shown.find("proxy").unwrap() < shown.find("magpie").unwrap(),
                 "{shown}"
@@ -3991,7 +4808,7 @@ mod tests {
                 shown.find("magpie").unwrap() < shown.find("alpha.example").unwrap(),
                 "{shown}"
             );
-            (magpie_badge(&line).unwrap(), proxy_badge(&line).unwrap())
+            (magpie_badge(&lines).unwrap(), proxy_badge(&lines).unwrap())
         };
 
         let (m, p) = build(Some(magpie_ok("alpha")));
@@ -4020,11 +4837,8 @@ mod tests {
         // No magpie state at all -> no badge.
         let mut h = host("alpha", &[40960]);
         h.proxy = Some(proxy_ok("alpha"));
-        let line = host_heading(&h, &cfg, &roles, false, 200, 0)
-            .into_iter()
-            .next()
-            .unwrap();
-        assert!(magpie_badge(&line).is_none());
+        let lines = host_heading(&h, &cfg, &roles, false, 200, 0);
+        assert!(magpie_badge(&lines).is_none());
     }
 
     #[test]
@@ -4052,14 +4866,17 @@ mod tests {
             .map(text)
             .collect();
         let joined = wide.join("\n");
+        let gateway_line = wide
+            .iter()
+            .find(|l| l.contains("local  proxy"))
+            .unwrap_or_else(|| panic!("{joined}"));
         assert!(
-            wide[0].contains("local  proxy 127.0.0.1:7897 ✓")
-                && wide[0].contains("magpie 127.0.0.1:3425 ✓ 0.1.6776"),
+            gateway_line.contains("local  proxy 127.0.0.1:7897 ✓")
+                && gateway_line.contains("magpie 127.0.0.1:3425 ✓ 0.1.6776"),
             "{joined}"
         );
         assert!(
-            wide.iter()
-                .any(|l| l.contains("CHANNEL") && l.contains("SERVICE") && l.contains("REMOTE")),
+            joined.contains("proxy ✓") && joined.contains(" → ✓ reach ok 204 14ms"),
             "{joined}"
         );
         assert_eq!(
@@ -4073,8 +4890,11 @@ mod tests {
             "{joined}"
         );
         assert!(
-            wide.iter()
-                .any(|l| { l.contains("proxy ✓") && l.contains("27894→127.0.0.1:7897") }),
+            wide.iter().any(|l| {
+                l.contains("proxy ✓")
+                    && l.contains("local running · tunnel 27894→127.0.0.1:7897")
+                    && l.contains("remote env :27894")
+            }),
             "{joined}"
         );
         assert!(
@@ -4082,8 +4902,7 @@ mod tests {
                 l.contains("magpie ✓")
                     && l.contains("34250→127.0.0.1:3425")
                     && l.contains("0.1.6776")
-                    && l.contains("ok 200 6ms")
-            }),
+            }) && joined.contains("✓ reach ok 200 6ms"),
             "{joined}"
         );
 
@@ -4092,7 +4911,7 @@ mod tests {
         assert!(narrow.contains("proxy ✓"), "{narrow}");
         assert!(narrow.contains("magpie ✓"), "{narrow}");
         assert!(narrow.contains("tunnel 34250→127.0.0.1:3425"), "{narrow}");
-        assert!(narrow.contains("provider mac → tunnel"), "{narrow}");
+        assert!(narrow.contains("mac → tunnel"), "{narrow}");
         assert!(narrow.contains("reach ok 200 6ms"), "{narrow}");
 
         // Warning case: tunnel reachable, remote Magpie not running.
@@ -4119,7 +4938,109 @@ mod tests {
         assert!(text(&view.lines[start]).contains("magpie"));
         for line in &view.lines[start..end] {
             assert!(line.highlight);
-            assert!(text(line).starts_with("▸ "));
         }
+    }
+    #[test]
+    fn partial_probe_is_online_with_warning_not_false_no_gpu() {
+        use crate::model::{Domain, ProbeWarning, WarningKind};
+        let roles = Roles::load(std::path::Path::new("/nonexistent-roles"));
+        let cfg = Config {
+            show_all: true,
+            ..Config::default()
+        };
+        let mut h = Host::new("partial".into());
+        h.online = true;
+        h.tried = true;
+        h.probe.system = DomainState::Ok;
+        h.probe.gpu = DomainState::Unknown;
+        h.probe.processes = DomainState::Unknown;
+        h.probe.storage = DomainState::Ok;
+        h.probe.warnings = vec![ProbeWarning::new(
+            Domain::Transport,
+            WarningKind::Partial,
+            "probe timed out after 10s; partial data",
+        )];
+        h.info = Some(crate::model::HostInfo {
+            hostname: "partial".into(),
+            ..Default::default()
+        });
+        h.sampled_at = Some(std::time::Instant::now());
+        h.fs = vec![Fs {
+            mount: "/data".into(),
+            fstype: "ext4".into(),
+            source: "/dev/sda".into(),
+            size: 1_000_000,
+            used: 100,
+            avail: 999_900,
+        }];
+        let all: String = build_all(&[h.clone()], &cfg, &roles, 100, false, &HashSet::new(), 0)
+            .iter()
+            .map(|l| text(l) + "\n")
+            .collect();
+        assert!(all.contains("GPU state unknown"), "{all}");
+        assert!(!all.contains("no NVIDIA GPU"), "{all}");
+        assert!(
+            all.contains("! transport: probe timed out after 10s; partial data"),
+            "{all}"
+        );
+        let data: String = build_data(&[h], &cfg, &roles, 100)
+            .iter()
+            .map(|l| text(l) + "\n")
+            .collect();
+        assert!(
+            data.contains("! transport: probe timed out after 10s; partial data"),
+            "{data}"
+        );
+
+        // A complete probe with no GPU still says "no NVIDIA GPU".
+        let mut cpu = Host::new("cpu".into());
+        cpu.online = true;
+        cpu.tried = true;
+        cpu.probe.system = DomainState::Ok;
+        cpu.probe.gpu = DomainState::Ok;
+        cpu.probe.processes = DomainState::Ok;
+        cpu.probe.storage = DomainState::Skipped;
+        cpu.info = Some(crate::model::HostInfo {
+            hostname: "cpu".into(),
+            ..Default::default()
+        });
+        let all: String = build_all(&[cpu], &cfg, &roles, 100, false, &HashSet::new(), 0)
+            .iter()
+            .map(|l| text(l) + "\n")
+            .collect();
+        assert!(all.contains("no NVIDIA GPU"), "{all}");
+        assert!(!all.contains("GPU state unknown"), "{all}");
+    }
+
+    #[test]
+    fn remote_gpu_timeout_warns_instead_of_claiming_no_gpu() {
+        use crate::model::{Domain, ProbeWarning, WarningKind};
+        let roles = Roles::load(std::path::Path::new("/nonexistent-roles"));
+        let cfg = Config::default();
+        let mut h = Host::new("slowgpu".into());
+        h.online = true;
+        h.tried = true;
+        h.probe.system = DomainState::Ok;
+        h.probe.gpu = DomainState::Unknown;
+        h.probe.processes = DomainState::Unknown;
+        h.probe.warnings = vec![ProbeWarning::new(
+            Domain::Gpu,
+            WarningKind::Timeout,
+            "nvidia-smi timed out after 10s",
+        )];
+        h.info = Some(crate::model::HostInfo {
+            hostname: "slowgpu".into(),
+            ..Default::default()
+        });
+        let lines: String = build_gpu(&[h], &cfg, &roles, 100, false, &HashSet::new(), 0)
+            .iter()
+            .map(|l| text(l) + "\n")
+            .collect();
+        assert!(lines.contains("GPU state unknown"), "{lines}");
+        assert!(
+            lines.contains("! gpu: nvidia-smi timed out after 10s"),
+            "{lines}"
+        );
+        assert!(!lines.contains("no NVIDIA GPU"), "{lines}");
     }
 }

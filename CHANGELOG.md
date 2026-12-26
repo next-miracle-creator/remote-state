@@ -4,6 +4,186 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- K1 tunnel ownership and opt-in Mac reconciler:
+  - Proxy and Magpie LaunchAgents now run per-channel wrappers
+    `ssh-proxy-<alias>` / `ssh-magpie-<alias>` (process name visible via
+    `exec -a`), forwarding with `-T` instead of `-NT`, and append a remote K1
+    owner helper that records the owning `sshd` PID, start time, boot id, UID,
+    channel, alias and port under
+    `~/.local/state/remote-state/tunnels/<channel>-<alias>.owner` (0700/0600).
+    Legacy `ssh-<alias>` and direct-`ssh` services are upgraded.
+  - Stop, uninstall and repair clean up only a re-verified recorded owner
+    (boot id, start time, UID, `sshd` command) before choosing a port; stale
+    records are removed without signalling, and unknown listeners are never
+    killed. Proxy port selection rescans after release and reuses the old
+    port when free, otherwise chooses a fresh one; Magpie keeps its fixed
+    port and refuses an unknown holder with manual instructions.
+  - `remote-state reconcile [--filter=PAT] [--exclude=PAT]` converges already
+    installed services only: local gateway baseline first, one combined SSH
+    probe per host, repairs legacy/stopped/broken services, respects explicit
+    `launchctl disable` labels, skips SSH errors, backs off failed hosts
+    exponentially (30s–300s) in `reconcile-state.json`, and never installs a
+    first service. `reconcile --install-agent [--interval=SEC]` manages opt-in
+    LaunchAgent `local.remote-state.reconcile` with private logs and persisted
+    filter/exclude/config paths; `--uninstall-agent` removes it.
+  - Proxy port changes now sync canonical managed harness files (Codex
+    `~/.codex/.env`, Claude Code `~/.claude/settings.json`, including Codex
+    `app-server` daemon restart when active), audit known config files still
+    referencing the old port, and report that running sessions and Orca
+    profiles need refresh/reconnect. Custom proxy/NO_PROXY values are left
+    untouched; `agy` reads `proxy.env` dynamically.
+- Framed embedded remote terminal for `magpie tui` and the official agent
+  installers: SSH runs in a local pseudo-terminal with a remote TTY (`-t`)
+  inside a bordered modal over remote-state's own screen; output is rendered
+  through `vt100`, terminal queries (colour, cursor position, device
+  attributes, window size) are answered locally, keys are forwarded, and
+  terminal resize updates the PTY and parser. `Ctrl-C` copies the visible
+  screen as plain text and `Ctrl-]` closes the modal. A non-zero exit keeps
+  the final screen and error status visible until a key is pressed.
+- Interactive installer retry: when an Apply step cannot install a CLI
+  noninteractively (for example Pi's official installer asking to bootstrap
+  Node.js/npm or start Pi), the failure report records the failed installer
+  and offers `i` to run the official script in the framed embedded terminal.
+  State refreshes on return, the satisfied retry disappears, and the Apply's
+  checked agents/model choices are restored for the next `a`. The Agent
+  workspace tab also has `i` for the selected core agent's official installer.
+- Agent fleet comparison matrix: wide terminals show one aligned row per host
+  (`HOST MAGPIE LINK GATEWAY AGENTS WARN CHECKED`) with the selected row
+  expanded to full facts; narrow terminals use a compact card per host. The
+  agent workspace table has a detected→model gutter, and the local gateway
+  baseline appears only when unchecked or unhealthy (always in `net`).
+- Host workspace overview is summary-first: a four-card
+  `HOST`/`GPU`/`NETWORK`/`AGENT` dashboard, a derived readiness summary
+  (`ready`/`degraded`/`checking`/`offline`, idle cards, disk alerts, proxy,
+  Magpie, gateway, link, agents, `login ?`, sample age) with `! note`
+  warnings, then labelled `STATUS`, `HOST` and `AGENT` sections. Shared keymap
+  hints drive both the footer and `?` help.
+- `reconcile` and its opt-in LaunchAgent documented in the README; new source
+  modules `embedded_tui`, `tunnel_owner`, `reconcile`, `keys` and `status`.
+
+### Changed
+
+- Probe semantics refactor — one fact, one state, one derived judgment:
+  - The remote probe now closes each domain explicitly (`S system|gpu|
+    processes|storage <state>`) and emits structured warnings. The client stores
+    a per-domain `ProbeStatus` instead of a global `probe_complete` flag plus
+    string-prefixed warnings, so a storage or Docker failure no longer makes
+    GPU completeness unknown, and no logic parses warning text.
+  - "No NVIDIA GPU" is only claimed when the GPU domain answered completely
+    with an empty list; `unsupported`, `skipped`, `partial` and `unknown` get
+    their own wording. Capacity judgments require a known GPU domain.
+  - "Idle" is the utilization signal only (util < 10%); a nearly-full card is
+    still idle and its free VRAM is shown separately. The `full` card state was
+    removed.
+  - Offline hosts display no historical values. Missing domains on a partial
+    online probe are unknown, never backfilled from the previous sample.
+  - Per-card process attribution is rolled up by container, ranked by summed
+    VRAM with longer runtime as the equal-memory tie-break, and shows at most
+    two groups (`+N more` beyond that). Docker being unreadable only reduces
+    detail, never capacity.
+  - `--check` requires a single GPU-known host to satisfy every requested
+    constraint together (`--need`/`--total`/`--min-free` are a same-host AND),
+    excludes unknown-GPU hosts from a positive result, reports `N unknown`, and
+    keeps the 0/1/2 exit contract. JSON keeps `schema_version` 1 and the legacy
+    `probe_complete`/`probe_warnings` fields (derived) while adding a
+    structured `probe` object; summary GPU counts include only known hosts.
+- The `free`/`avail` view is merged into the GPU view's rank mode; `free`,
+  `avail` and `free-state` remain compatibility aliases.
+- Fleet and workspace presentation pass:
+  - `all`/`gpu` now use one fleet-wide GPU table header instead of repeating
+    the same header above every host.
+  - data views list shared network exports once above local host mounts, and
+    tables carry a consistent two-column gutter; the net view adds a
+    right-aligned per-host proxy/magpie summary.
+  - key hints come from the shared footer and contextual help only; the
+    duplicate in-body action row is gone. Notices replace the legend line for
+    their short lifetime so the body height no longer jumps.
+- Harness proxy panel (`p` in the workspace `agent` tab): fresh read-only probe
+  on open for Codex, `agy` and Claude Code, with green configured state,
+  default set checks for Codex/`agy`, `Space` to set/update, `x` to remove/revert,
+  `r` recheck and a confirmation summary showing exact files, old→new values,
+  backups, caveats and conditional Codex daemon restart. Writes only managed
+  entries in `~/.codex/.env`, the `~/.bashrc` `agy()` wrapper and
+  `~/.claude/settings.json` `env`; uses the remote `proxy.env` port or local
+  tunnel LaunchAgent fallback without a tunnel health check; never touches
+  Magpie/providers/keys/routes and is not available in one-shot/JSON.
+- Apply installer handling: official Claude/Codex/Pi install scripts over
+  HTTPS only (TLS 1.2+, private 0600 temp files, noninteractive during Apply)
+  with Pi's Node/npm bootstrap failure reported accurately and offered for
+  interactive retry; Codex uses Homebrew cask on macOS when available with the
+  vendor script fallback; interactive install is also available from the
+  Agent tab (`i`).
+- Apply/Update busy flows show per-step elapsed time, stop the remote script's
+  whole process group on `Ctrl-X`, timeout or control-channel loss, and keep
+  the failure report's manual guide and retry behavior secret-free.
+
+### Fixed
+
+- Probe judgment and latency:
+  - The remote script takes one `nvidia-smi -q -x` snapshot, parsed remotely
+    into card and compute-process records, instead of two sequential CSV
+    queries; Docker/disk probes overlap with it instead of adding latency.
+  - Disk mounts are probed in parallel with a bounded `df` each, and mount
+    points are never stat()ed first (`[ -d "$mnt" ]` itself blocks on a hung
+    NFS mount). A timed-out mount is omitted with a
+    `disk: /mount probe timed out` warning instead of stalling the whole
+    sample; the portable no-timeout path uses a `/proc`-polled runner that does
+    not wait on an unkillable process.
+  - A host that emitted its `H` record stays `online` with partial data when
+    the probe times out or the SSH session drops mid-sample. The client resets
+    its idle deadline while output is arriving, keeps already-received
+    GPU/process/disk rows, marks `probe_complete: false`, and adds a warning;
+    an empty GPU list is shown as `GPU probe incomplete` rather than `no NVIDIA
+    GPU`. `--json` gains `probe_complete` and `probe_warnings`.
+  - Pre-auth `banner exchange` timeouts are classified with `MaxStartups` and
+    fast pre-auth disconnects as retryable, with four attempts and jittered
+    backoff.
+- Fixed installer error reporting: when the proxy download succeeded but the
+  installer itself failed, the direct-download fallback no longer masks that
+  error as "could not download the installer"; the underlying installer
+  output is preserved in the failure detail.
+- Tunnel failover ownership and consumer split-brain:
+  - Ensure/repair now stops the old managed service and cleans its recorded
+    owner before selecting a port, detects legacy/direct/owner-less running
+    services as unmanaged rather than "healthy", and requires the managed
+    wrapper file to match before treating a plist as current. A working tunnel
+    backed by a stopped LaunchAgent is repaired by the reconciler.
+  - Proxy port changes rewrite only canonical managed Codex/Claude proxy
+    values tied to the old port and always report remaining stale references
+    and running-session/Orca refresh needs instead of leaving consumers on a
+    dead port silently.
+  - Magpie repairs clean the alias's old owner record before reusing the
+    fixed port and fail explicitly on an unknown holder instead of changing
+    the port silently.
+- Audit pass over modal, workspace and agent flows:
+  - Live footer notices render on their own line above the key hints instead
+    of being appended after long workspace hints and clipped out of view; long
+    notices clip at the configured width.
+  - Workspace screens consume unhandled keys instead of letting them fall
+    through to root selection, target, sort, filter or action shortcuts; the
+    active tab still scrolls with ↑/↓, `j`/`k`, PgUp/PgDn, Space, Home/End and
+    `g`/`G`, and the net tab clamps its channel selection to the channel list.
+  - The mouse wheel scrolls the topmost modal or help overlay (clamped to its
+    measured maximum) instead of moving the hidden page behind it; root
+    scrolling resumes when no modal is open.
+  - Apply, TUI and Update actions explain when no agent probe has returned yet,
+    when the probe failed with an SSH error, or when Magpie is not installed,
+    instead of opening a dialog or silently doing nothing; net actions with
+    no visible hosts explain the filter instead of ignoring the key.
+  - Closing an embedded `magpie tui` or installer terminal re-arms the
+    workspace probe/agent refresh for the inspected host.
+- Long unbroken SSH errors, URLs and paths wrap inside notes instead of running
+  past the panel; embedded newlines/tabs in backend messages are normalized to
+  one terminal row. Below 70 columns the data view drops secondary TYPE/SIZE/
+  USED columns to keep HOST/ROLE/MOUNT/FREE/USE readable, GPU process paths and
+  multi-letter net health labels no longer overrun their row, root/net/agent
+  titles use width-aware compact forms, and agent fleet warnings wrap instead
+  of clipping.
+
 ## [2.9.0] - 2026-12-26
 
 ### Added

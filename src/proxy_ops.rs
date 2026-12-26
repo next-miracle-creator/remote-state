@@ -24,6 +24,7 @@ use crate::proxy::{
     self, is_loopback, valid_label, valid_remote_env, Health, LocalService, LocalStatus,
     ProxySettings, ProxyState, Reach, RemoteProbe, RemoteState,
 };
+use crate::tunnel_owner::{self, OwnerCleanup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetAction {
@@ -318,30 +319,41 @@ fn choose_port(
     wrapper_dir: &Path,
 ) -> Result<PortChoice, String> {
     let label = expected_label(settings, alias);
-    let plist_ok = local.plist.is_some()
-        && local.parse_error.is_none()
-        && local.label == label
-        && has_expected_wrapper_program(local, alias, wrapper_dir);
+    let plist_shape_ok =
+        local.plist.is_some() && local.parse_error.is_none() && local.label == label;
+    let current_plist = plist_shape_ok
+        && has_expected_wrapper_program(local, alias, wrapper_dir)
+        && local.owner_helper;
     let valid_forward = local
         .forward
         .as_ref()
-        .filter(|f| plist_ok && f.upstream == settings.upstream && is_loopback(&f.bind));
+        .filter(|f| plist_shape_ok && f.upstream == settings.upstream && is_loopback(&f.bind));
 
     if let Some(f) = valid_forward {
         match local.status {
             LocalStatus::Running => {
+                // Plan preview only: execute_ensure stops the local service and
+                // cleans this channel's recorded remote owner before choosing.
+                // A gracefully closed tunnel normally releases its port, so the
+                // same port can be reused; a still-unknown holder falls back to
+                // a fresh port during execution.
                 let listening = remote_ports.contains(&f.port);
                 return Ok(PortChoice {
                     port: f.port,
-                    rewrite_plist: false,
-                    start: !listening,
-                    note: Some(if listening {
-                        format!("reuse existing tunnel port :{}", f.port)
-                    } else {
+                    rewrite_plist: !current_plist,
+                    start: true,
+                    note: Some(if !current_plist {
                         format!(
-                            "restart service on existing port :{} (not listening)",
+                            "rewrite LaunchAgent and restart on existing port :{} (or the next free port if it stays occupied)",
                             f.port
                         )
+                    } else if listening {
+                        format!(
+                            "stop, release or clean :{} if possible, then restart on the same port; otherwise choose a free port",
+                            f.port
+                        )
+                    } else {
+                        format!("restart service on existing port :{}", f.port)
                     }),
                 });
             }
@@ -349,7 +361,7 @@ fn choose_port(
                 if !remote_ports.contains(&f.port) {
                     return Ok(PortChoice {
                         port: f.port,
-                        rewrite_plist: false,
+                        rewrite_plist: !current_plist,
                         start: true,
                         note: Some(format!("reuse configured port :{}", f.port)),
                     });
@@ -360,7 +372,7 @@ fn choose_port(
                     rewrite_plist: true,
                     start: true,
                     note: Some(format!(
-                        "port :{} is occupied; choose free port :{port}",
+                        "port :{} is occupied; choose free port :{port} (a recorded owner for this host/channel is cleaned first)",
                         f.port
                     )),
                 });
@@ -411,7 +423,8 @@ pub fn plan_action(
             // an older tunnel is serving). A running service that still points
             // directly at ssh instead of the per-host wrapper is upgraded.
             let running_without_wrapper = local.status == LocalStatus::Running
-                && !has_expected_wrapper_program(local, alias, wrapper_dir);
+                && (!has_expected_wrapper_program(local, alias, wrapper_dir)
+                    || !local.owner_helper);
             if health == Health::Ok && !running_without_wrapper {
                 let port = local.port().or_else(|| {
                     state
@@ -457,6 +470,17 @@ pub fn plan_action(
                 wrapper_dir,
             )?;
             let mut steps = Vec::new();
+            if local.status == LocalStatus::Running {
+                steps.push(format!(
+                    "stop {label} so the old local session releases its remote listener"
+                ));
+            }
+            if local.status != LocalStatus::Missing {
+                steps.push(
+                    "clean this host/channel's recorded remote tunnel owner if present (verified PID, boot id, /proc start time and UID only)"
+                        .into(),
+                );
+            }
             if choice.rewrite_plist {
                 let wrapper = tilde_path(&wrapper_dir.join(wrapper_filename(alias)));
                 if running_without_wrapper {
@@ -468,10 +492,14 @@ pub fn plan_action(
             }
             if choice.start {
                 match local.status {
-                    LocalStatus::Running => {
-                        steps.push(format!("restart {label} on port :{}", choice.port))
-                    }
-                    _ => steps.push(format!("enable and start {label}")),
+                    LocalStatus::Running => steps.push(format!(
+                        "restart {label} on port :{} (or the next free port if it stays occupied)",
+                        choice.port
+                    )),
+                    _ => steps.push(format!(
+                        "enable and start {label} on port :{} (or the next free port if it stays occupied)",
+                        choice.port
+                    )),
                 }
             }
             if !choice.rewrite_plist && local.status == LocalStatus::Running && !choice.start {
@@ -497,7 +525,7 @@ pub fn plan_action(
             if let Some(old) = local.port() {
                 if old != choice.port {
                     warnings.push(format!(
-                        "port changes from :{old} to :{}; the remote proxy.env will be updated to match",
+                        "port changes from :{old} to :{}; remote proxy.env and managed harness proxy files are updated, while Orca profiles, VS Code settings and already-running sessions may need a refresh/reconnect",
                         choice.port
                     ));
                 }
@@ -1042,6 +1070,74 @@ fn remote_ports(ctx: &OpContext, alias: &str) -> Result<HashSet<u16>, String> {
     Ok(ports)
 }
 
+/// Remove this channel's recorded remote tunnel owner, if any. The remote
+/// script verifies UID, boot id, /proc start time and sshd process identity
+/// before signalling; an unrecognised or mismatched record is left untouched.
+fn cleanup_remote_owner(
+    ctx: &OpContext,
+    alias: &str,
+    port: Option<u16>,
+) -> Result<OwnerCleanup, String> {
+    let script = tunnel_owner::cleanup_script(ctx.channel, alias, port);
+    let timeout = Duration::from_secs(ctx.ssh_opts.probe_timeout.max(16));
+    let out = proxy::run_ssh_script(alias, &ctx.ssh_opts, "sh -s", &script, timeout)
+        .map_err(|e| format!("remote tunnel owner cleanup failed: {e}"))?;
+    let cleanup = tunnel_owner::parse_cleanup(&out);
+    if cleanup.status == "error" {
+        return Err(cleanup
+            .detail
+            .unwrap_or_else(|| "remote tunnel owner cleanup gave no result".into()));
+    }
+    Ok(cleanup)
+}
+
+/// Poll the listener set briefly after stopping/cleaning our own tunnel. A
+/// healthy sshd session usually releases its forwarded port promptly; a
+/// stale one may need the recorded owner to be signalled first.
+fn wait_remote_port_free(ctx: &OpContext, alias: &str, port: u16, timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match magpie::remote_listen_ports(alias, &ctx.ssh_opts) {
+            Ok(ports) if !ports.contains(&port) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn owner_cleanup_note(cleanup: &OwnerCleanup) -> String {
+    match cleanup.status.as_str() {
+        "killed" => format!(
+            "stopped recorded remote tunnel owner pid {}",
+            cleanup
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".into())
+        ),
+        "stale_removed" => "removed stale remote tunnel owner record".into(),
+        "noowner" => "no recorded remote tunnel owner".into(),
+        "alive" => format!(
+            "recorded remote tunnel owner pid {} did not exit after TERM",
+            cleanup
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".into())
+        ),
+        other => format!(
+            "remote tunnel owner cleanup {other}{}",
+            cleanup
+                .detail
+                .as_deref()
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default()
+        ),
+    }
+}
+
 fn remote_configure(ctx: &OpContext, alias: &str, port: u16) -> Result<(), String> {
     if !valid_remote_env(&ctx.settings.remote_env) {
         return Err("invalid remote proxy env path".into());
@@ -1149,14 +1245,31 @@ pub fn render_wrapper(alias: &str, ssh_program: &str) -> String {
     render_wrapper_for(NetChannel::Proxy, alias, ssh_program)
 }
 
-fn is_managed_wrapper_for(channel: NetChannel, content: &str, alias: &str) -> bool {
-    let prefix = format!("exec -a {} ", channel.wrapper_filename(alias));
+fn is_managed_wrapper_named(content: &str, filename: &str) -> bool {
+    let prefix = format!("exec -a {filename} ");
     let mut lines = content.lines();
     let first = lines.next();
     let second = lines.next();
     lines.next().is_none()
         && first == Some("#!/bin/sh")
         && second.is_some_and(|l| l.starts_with(&prefix) && l.ends_with(" \"$@\""))
+}
+
+fn is_managed_wrapper_for(channel: NetChannel, content: &str, alias: &str) -> bool {
+    is_managed_wrapper_named(content, &channel.wrapper_filename(alias))
+        || channel
+            .legacy_wrapper_filename(alias)
+            .is_some_and(|legacy| is_managed_wrapper_named(content, &legacy))
+}
+
+/// The current wrapper spelling exists and is a managed wrapper file. Used by
+/// the reconciler so a deleted or damaged wrapper is repaired even while the
+/// already-loaded process keeps running.
+fn wrapper_file_ready(channel: NetChannel, alias: &str, wrapper_dir: &Path) -> bool {
+    let name = channel.wrapper_filename(alias);
+    fs::read_to_string(wrapper_dir.join(&name))
+        .ok()
+        .is_some_and(|content| is_managed_wrapper_named(&content, &name))
 }
 
 #[cfg(test)]
@@ -1225,20 +1338,39 @@ fn ensure_wrapper(ctx: &OpContext, alias: &str) -> Result<PathBuf, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => write_wrapper(&path, &content)?,
         Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
     }
+    // Remove the pre-rename proxy wrapper once the new channel-named wrapper
+    // is in place. Only a file whose exact managed content matches is removed.
+    if let Some(legacy) = ctx.channel.legacy_wrapper_filename(alias) {
+        let legacy_path = ctx.wrapper_dir.join(&legacy);
+        if let Ok(existing) = fs::read_to_string(&legacy_path) {
+            if is_managed_wrapper_named(&existing, &legacy) {
+                let _ = fs::remove_file(&legacy_path);
+            }
+        }
+    }
     Ok(path)
 }
 
 fn remove_managed_wrapper(ctx: &OpContext, alias: &str) -> Result<bool, String> {
-    let path = wrapper_path(ctx, alias);
-    match fs::read_to_string(&path) {
-        Ok(content) if is_managed_wrapper_for(ctx.channel, &content, alias) => {
-            fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-            Ok(true)
-        }
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    let mut removed = false;
+    let mut names = vec![ctx.channel.wrapper_filename(alias)];
+    if let Some(legacy) = ctx.channel.legacy_wrapper_filename(alias) {
+        names.push(legacy);
     }
+    for name in names {
+        let path = ctx.wrapper_dir.join(&name);
+        match fs::read_to_string(&path) {
+            Ok(content) if is_managed_wrapper_named(&content, &name) => {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                removed = true;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    Ok(removed)
 }
 
 fn log_file_path(base: &Path, stream: &str) -> PathBuf {
@@ -1299,6 +1431,7 @@ pub fn render_plist(
     let log_base = absolute_path(log_dir).join(format!("proxy-{label}"));
     let log_base = log_base.display().to_string();
     render_plist_for(
+        NetChannel::Proxy,
         &label,
         &settings.upstream,
         &log_base,
@@ -1321,6 +1454,7 @@ pub fn render_magpie_plist(
     let log_base = absolute_path(log_dir).join(format!("magpie-{alias}"));
     let log_base = log_base.display().to_string();
     render_plist_for(
+        NetChannel::Magpie,
         &label,
         &settings.upstream,
         &log_base,
@@ -1333,6 +1467,7 @@ pub fn render_magpie_plist(
 
 #[allow(clippy::too_many_arguments)]
 fn render_plist_for(
+    channel: NetChannel,
     label: &str,
     upstream: &str,
     log_base: &str,
@@ -1356,7 +1491,7 @@ fn render_plist_for(
         config_s,
         "-a".into(),
         "-x".into(),
-        "-NT".into(),
+        "-T".into(),
         "-S".into(),
         "none".into(),
         "-o".into(),
@@ -1376,6 +1511,7 @@ fn render_plist_for(
         "-R".into(),
         forward,
         alias.to_string(),
+        tunnel_owner::owner_command(channel, alias, port),
     ];
     let out_log = format!("{log_base}.out.log");
     let err_log = format!("{log_base}.err.log");
@@ -1701,7 +1837,7 @@ pub fn execute(
         return OpOutcome::fail(idx, ctx.channel, action, e);
     }
     match action {
-        NetAction::Ensure => execute_ensure(ctx, idx, &alias, initial),
+        NetAction::Ensure => execute_ensure(ctx, idx, &alias, initial, false),
         NetAction::Stop => execute_stop(ctx, idx, &alias),
         NetAction::Uninstall => execute_uninstall(ctx, idx, &alias),
     }
@@ -1712,17 +1848,34 @@ fn execute_ensure(
     idx: usize,
     alias: &str,
     initial: Option<&ProxyState>,
+    force_repair: bool,
 ) -> OpOutcome {
     let settings = &ctx.settings;
     let initial_health = initial.map(|s| s.health(settings));
     let initial_local = scan_target(ctx, idx);
+    let mut old_ports: Vec<u16> = Vec::new();
+    if let Some(p) = initial_local.port() {
+        old_ports.push(p);
+    }
+    if let Some(p) = initial
+        .and_then(|s| s.remote.last.as_ref())
+        .and_then(|p| p.env_port)
+    {
+        if !old_ports.contains(&p) {
+            old_ports.push(p);
+        }
+    }
+
     // Already usable: verify only. This preserves a working old tunnel when
     // the local LaunchAgent is stopped and avoids unnecessary file writes.
-    // The one exception is a running service whose LaunchAgent still invokes
-    // ssh directly: repair it so the process uses the ssh-<alias> wrapper.
-    let running_without_wrapper = initial_local.status == LocalStatus::Running
-        && !has_expected_wrapper_program(&initial_local, alias, &ctx.wrapper_dir);
-    if initial_health == Some(Health::Ok) && !running_without_wrapper {
+    // Running services still using the legacy wrapper spelling or the old
+    // `ssh -N` plist are upgraded so the process name and K1 owner helper are
+    // both current. `force_repair` is used by the reconciler to replace a
+    // usable-but-not-durable old tunnel with a managed one.
+    let wrapper_ok = has_expected_wrapper_program(&initial_local, alias, &ctx.wrapper_dir);
+    let stale_running = initial_local.status == LocalStatus::Running
+        && (!wrapper_ok || !initial_local.owner_helper);
+    if initial_health == Some(Health::Ok) && !stale_running && !force_repair {
         let local = initial_local;
         let port = local.port().or_else(|| {
             initial
@@ -1763,11 +1916,65 @@ fn execute_ensure(
         );
     }
 
-    // Preflight remote listener scan before touching local files. A failure
-    // here leaves both sides unchanged.
+    let label = expected_label(settings, alias);
+
+    // Stop a currently running local session first. A graceful stop normally
+    // makes its sshd child release the remote listener promptly; the K1 owner
+    // cleanup below covers the stale-session case that used to hold the port
+    // for hours after sleep or a network change.
+    if initial_local.status == LocalStatus::Running {
+        if let Err(e) = launchctl_stop(ctx, &label) {
+            return failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("cannot stop running {label} before repair: {e}"),
+                None,
+                None,
+            );
+        }
+        let stopped = wait_local(ctx, idx, false, Duration::from_millis(2200));
+        if stopped.status == LocalStatus::Running {
+            return failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("{label} did not stop before repair; retry Ensure"),
+                None,
+                None,
+            );
+        }
+    }
+
+    // Remove only this host/channel's recorded remote owner after verifying
+    // PID, boot id, /proc start time, UID and sshd identity. Unknown listeners
+    // are never touched; if one remains, choose_port picks a fresh port.
+    let cleanup = match cleanup_remote_owner(ctx, alias, None) {
+        Ok(c) => c,
+        Err(e) => {
+            return failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("{e} · local service was stopped; retry Ensure"),
+                None,
+                None,
+            );
+        }
+    };
+    let cleanup_note = owner_cleanup_note(&cleanup);
+    if cleanup.released() {
+        for old in &old_ports {
+            let _ = wait_remote_port_free(ctx, alias, *old, Duration::from_millis(2200));
+        }
+    }
+
+    // Re-scan remote listeners after stopping and owner cleanup. If the old
+    // port was released, choose_port reuses it; otherwise it picks a fresh
+    // free port and never kills an unrecorded remote process.
     let remote_ports = match remote_ports(ctx, alias) {
         Ok(p) => p,
-        Err(e) => return OpOutcome::fail(idx, ctx.channel, NetAction::Ensure, e),
+        Err(e) => return failure_with_local(ctx, idx, NetAction::Ensure, e, None, None),
     };
     let local = scan_target(ctx, idx);
     let used = used_local_ports(ctx);
@@ -1782,7 +1989,6 @@ fn execute_ensure(
         Ok(c) => c,
         Err(e) => return failure_with_local(ctx, idx, NetAction::Ensure, e, None, None),
     };
-    let label = expected_label(settings, alias);
     let path = local
         .plist
         .clone()
@@ -1895,12 +2101,12 @@ fn execute_ensure(
     let at = now_hms();
     let local_after = scan_target(ctx, idx);
     let (health, warnings) = health_from(local_after.clone(), &probe, &at, settings);
-    let kind = match health {
+    let mut kind = match health {
         Health::Ok => OpKind::Ok,
         Health::Warn => OpKind::Warn,
         _ => OpKind::Fail,
     };
-    let message = match kind {
+    let mut message = match kind {
         OpKind::Ok => format!("proxy_on usable on :{}", choice.port),
         OpKind::Warn => format!(
             "proxy_on usable on :{} with warning: {}",
@@ -1919,6 +2125,64 @@ fn execute_ensure(
             )
         }
     };
+    if cleanup.status != "noowner" {
+        message.push_str(" · ");
+        message.push_str(&cleanup_note);
+    }
+
+    // A port change must not leave managed harness proxy files pointing at the
+    // old port. Synchronise only canonical loopback values that match a known
+    // old port, then report unmanaged files still referencing it.
+    let old_ports_other: Vec<u16> = old_ports
+        .iter()
+        .copied()
+        .filter(|p| *p != choice.port)
+        .collect();
+    if !old_ports_other.is_empty() {
+        let sync = crate::harness_proxy::sync_after_port_change(
+            alias,
+            &ctx.ssh_opts,
+            &old_ports_other,
+            choice.port,
+            &settings.remote_env,
+        );
+        if !sync.updated.is_empty() {
+            message.push_str(&format!(
+                " · synced harness proxy: {}",
+                sync.updated.join(", ")
+            ));
+        }
+        if !sync.failed.is_empty() {
+            message.push_str(&format!(
+                " · harness proxy sync failed: {}",
+                sync.failed.join(", ")
+            ));
+            if kind == OpKind::Ok {
+                kind = OpKind::Warn;
+            }
+        }
+        let refs =
+            crate::harness_proxy::stale_proxy_config_refs(alias, &ctx.ssh_opts, &old_ports_other);
+        let old_desc = old_ports_other
+            .iter()
+            .map(|p| format!(":{p}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        if !refs.is_empty() {
+            message.push_str(&format!(
+                " · port changed from {old_desc}; configs still reference old port: {} (refresh or reconnect them; Orca profiles and already-running sessions are not rewritten automatically)",
+                refs.join(", ")
+            ));
+            if kind == OpKind::Ok {
+                kind = OpKind::Warn;
+            }
+        } else {
+            message.push_str(&format!(
+                " · port changed from {old_desc}; already-running sessions and Orca profiles using the old port need refresh/reconnect"
+            ));
+        }
+    }
+
     outcome_with_state(
         ctx,
         idx,
@@ -1963,6 +2227,22 @@ fn execute_stop(ctx: &OpContext, idx: usize, alias: &str) -> OpOutcome {
             None,
         );
     }
+    let cleanup = match cleanup_remote_owner(ctx, alias, None) {
+        Ok(c) => c,
+        Err(e) => {
+            return outcome_with_state(
+                ctx,
+                idx,
+                NetAction::Stop,
+                OpKind::Fail,
+                format!("stopped {label}, but {e}; retry Stop/Ensure"),
+                local_after,
+                None,
+                None,
+            );
+        }
+    };
+    let cleanup_note = owner_cleanup_note(&cleanup);
     let port = local_after.port().or_else(|| local.port());
     let probe = verify_probe(ctx, alias, port);
     let at = now_hms();
@@ -1980,6 +2260,11 @@ fn execute_stop(ctx: &OpContext, idx: usize, alias: &str) -> OpOutcome {
             OpKind::Ok,
             format!("stopped {label}; plist and remote proxy config kept for resume"),
         )
+    };
+    let message = if cleanup.status == "noowner" {
+        message
+    } else {
+        format!("{message} · {cleanup_note}")
     };
     outcome_with_state(
         ctx,
@@ -2027,6 +2312,20 @@ fn execute_uninstall(ctx: &OpContext, idx: usize, alias: &str) -> OpOutcome {
             NetAction::Uninstall,
             OpKind::Fail,
             format!("launchctl stop did not stop {label} · no files were removed; retry Uninstall"),
+            after_stop,
+            None,
+            None,
+        );
+    }
+    // Release our recorded remote listener before cleaning remote config.
+    // If this fails, keep the local plist so uninstall can be retried.
+    if let Err(e) = cleanup_remote_owner(ctx, alias, None) {
+        return outcome_with_state(
+            ctx,
+            idx,
+            NetAction::Uninstall,
+            OpKind::Fail,
+            format!("local service stopped, but {e}; LaunchAgent kept for retry"),
             after_stop,
             None,
             None,
@@ -2125,6 +2424,7 @@ fn magpie_valid_forward<'a>(
     let plist_ok = local.plist.is_some()
         && local.parse_error.is_none()
         && local.label == label
+        && local.owner_helper
         && has_expected_wrapper_program_for(NetChannel::Magpie, local, alias, wrapper_dir);
     local
         .forward
@@ -2155,7 +2455,8 @@ pub fn plan_magpie_action(
         .and_then(|s| s.remote.last.as_ref())
         .is_some_and(|p| p.tunnel_reachable());
     let running_without_wrapper = local.status == LocalStatus::Running
-        && !has_expected_wrapper_program_for(NetChannel::Magpie, local, alias, wrapper_dir);
+        && (!has_expected_wrapper_program_for(NetChannel::Magpie, local, alias, wrapper_dir)
+            || !local.owner_helper);
     let wrapper = tilde_path(&wrapper_dir.join(NetChannel::Magpie.wrapper_filename(alias)));
 
     match action {
@@ -2237,6 +2538,17 @@ pub fn plan_magpie_action(
             };
 
             let mut steps = Vec::new();
+            if local.status == LocalStatus::Running {
+                steps.push(format!(
+                    "stop {label} so the old local session releases the fixed remote listener"
+                ));
+            }
+            if local.status != LocalStatus::Missing {
+                steps.push(
+                    "clean this host/channel's recorded remote tunnel owner if present (verified PID, boot id, /proc start time and UID only)"
+                        .into(),
+                );
+            }
             if rewrite_plist {
                 if running_without_wrapper {
                     steps.push(format!("install wrapper {wrapper}"));
@@ -2248,7 +2560,9 @@ pub fn plan_magpie_action(
             if start {
                 match local.status {
                     LocalStatus::Running => steps.push(format!("restart {label} on port :{port}")),
-                    _ => steps.push(format!("enable and start {label}")),
+                    _ => steps.push(format!(
+                        "enable and start {label} on fixed port :{port} (refuse if an unknown holder remains)"
+                    )),
                 }
             }
             steps.push(format!(
@@ -2449,7 +2763,7 @@ pub fn execute_magpie(
         return OpOutcome::fail(idx, NetChannel::Magpie, action, e);
     }
     match action {
-        NetAction::Ensure => execute_magpie_ensure(ctx, idx, &alias, initial),
+        NetAction::Ensure => execute_magpie_ensure(ctx, idx, &alias, initial, false),
         NetAction::Stop => execute_magpie_stop(ctx, idx, &alias),
         NetAction::Uninstall => execute_magpie_uninstall(ctx, idx, &alias),
     }
@@ -2460,6 +2774,7 @@ fn execute_magpie_ensure(
     idx: usize,
     alias: &str,
     initial: Option<&MagpieState>,
+    force_repair: bool,
 ) -> OpOutcome {
     let settings = &ctx.magpie;
     let desired = settings.port_for(alias);
@@ -2468,17 +2783,19 @@ fn execute_magpie_ensure(
     let tunnel_works = initial
         .and_then(|s| s.remote.last.as_ref())
         .is_some_and(|p| p.tunnel_reachable());
-    let running_without_wrapper = initial_local.status == LocalStatus::Running
-        && !has_expected_wrapper_program_for(
+    let stale_running = initial_local.status == LocalStatus::Running
+        && (!has_expected_wrapper_program_for(
             NetChannel::Magpie,
             &initial_local,
             alias,
             &ctx.wrapper_dir,
-        );
+        ) || !initial_local.owner_helper);
 
-    // Tunnel already reachable: verify only. Remote Magpie readiness may still
-    // produce a warning, but files and the running service are left alone.
-    if tunnel_works && !running_without_wrapper {
+    // Tunnel already reachable and current: verify only. Remote Magpie
+    // readiness may still produce a warning, but files and the running service
+    // are left alone. Old `ssh -N` plists and the reconciler force path are
+    // upgraded to the managed K1 owner helper instead.
+    if tunnel_works && !stale_running && !force_repair {
         let local = initial_local;
         let port = local.port().unwrap_or(desired);
         let probe = verify_magpie_probe(ctx, alias, port);
@@ -2518,39 +2835,76 @@ fn execute_magpie_ensure(
         );
     }
 
-    // Preflight remote listeners before touching local files. The remote port
-    // is fixed because the remote Magpie provider points at it: never silently
-    // choose another port, and never kill a remote process.
+    let label = ctx_label(ctx, alias);
+
+    // Stop the old local process first so a graceful disconnect can release
+    // the fixed remote port; then clean only this channel/alias's recorded
+    // owner (verified PID, boot id, /proc start time, UID).
+    if initial_local.status == LocalStatus::Running {
+        if let Err(e) = launchctl_stop(ctx, &label) {
+            return magpie_failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("cannot stop running {label} before repair: {e}"),
+                None,
+                None,
+            );
+        }
+        let stopped = wait_local(ctx, idx, false, Duration::from_millis(2200));
+        if stopped.status == LocalStatus::Running {
+            return magpie_failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("{label} did not stop before repair; retry Ensure"),
+                None,
+                None,
+            );
+        }
+    }
+    let cleanup = match cleanup_remote_owner(ctx, alias, None) {
+        Ok(c) => c,
+        Err(e) => {
+            return magpie_failure_with_local(
+                ctx,
+                idx,
+                NetAction::Ensure,
+                format!("{e} · local service was stopped; retry Ensure"),
+                None,
+                None,
+            );
+        }
+    };
+    let cleanup_note = owner_cleanup_note(&cleanup);
+    if cleanup.released() {
+        let _ = wait_remote_port_free(ctx, alias, desired, Duration::from_millis(2200));
+    }
+
+    // The remote port is fixed because the remote Magpie provider points at
+    // it. After cleaning our own recorded owner, a remaining listener is an
+    // unknown holder: refuse rather than silently change the port or kill it.
     let remote_ports = match magpie::remote_listen_ports(alias, &ctx.ssh_opts) {
         Ok(p) => p,
-        Err(e) => return OpOutcome::fail(idx, NetChannel::Magpie, NetAction::Ensure, e),
+        Err(e) => return magpie_failure_with_local(ctx, idx, NetAction::Ensure, e, None, None),
     };
-    let local = scan_target(ctx, idx);
-    let valid = magpie_valid_forward(settings, &local, alias, &ctx.wrapper_dir);
-    let local_port = valid.map(|f| f.port);
-    // A direct-ssh plist (no wrapper yet) is still our running tunnel; allow
-    // the upgrade to reuse its fixed port instead of treating it as a conflict.
-    let ours_on_desired = local.status == LocalStatus::Running
-        && local.parse_error.is_none()
-        && local.label == ctx_label(ctx, alias)
-        && local.forward.as_ref().is_some_and(|f| {
-            f.port == desired && f.upstream == settings.upstream && is_loopback(&f.bind)
-        });
-    if remote_ports.contains(&desired) && !ours_on_desired {
+    if remote_ports.contains(&desired) {
         return magpie_failure_with_local(
             ctx,
             idx,
             NetAction::Ensure,
             format!(
-                "remote port :{desired} is already in use; remote-state will not choose another port automatically because the remote Magpie provider points at it. Stop the process using it, or set 'magpie port {alias} <port>' and update the remote provider 'mac' to that port"
+                "remote port :{desired} is already in use by an unrecorded process after owner cleanup ({cleanup_note}); remote-state will not choose another port automatically because the remote Magpie provider points at it. Stop the process using it, or set 'magpie port {alias} <port>' and update the remote provider 'mac' to that port"
             ),
             None,
             None,
         );
     }
 
+    let local = scan_target(ctx, idx);
+    let valid = magpie_valid_forward(settings, &local, alias, &ctx.wrapper_dir);
+    let local_port = valid.map(|f| f.port);
     let rewrite_plist = local_port != Some(desired);
-    let label = ctx_label(ctx, alias);
     let path = local
         .plist
         .clone()
@@ -2679,7 +3033,7 @@ fn execute_magpie_ensure(
         Health::Warn => OpKind::Warn,
         _ => OpKind::Fail,
     };
-    let message = match kind {
+    let mut message = match kind {
         OpKind::Ok => format!(
             "Magpie tunnel usable on :{desired}; remote Magpie running and provider '{}' points to tunnel",
             magpie::REMOTE_PROVIDER
@@ -2699,6 +3053,10 @@ fn execute_magpie_ensure(
             )
         }
     };
+    if cleanup.status != "noowner" {
+        message.push_str(" · ");
+        message.push_str(&cleanup_note);
+    }
     magpie_outcome_with_state(
         ctx,
         idx,
@@ -2742,6 +3100,22 @@ fn execute_magpie_stop(ctx: &OpContext, idx: usize, alias: &str) -> OpOutcome {
             None,
         );
     }
+    let cleanup = match cleanup_remote_owner(ctx, alias, None) {
+        Ok(c) => c,
+        Err(e) => {
+            return magpie_outcome_with_state(
+                ctx,
+                idx,
+                NetAction::Stop,
+                OpKind::Fail,
+                format!("stopped {label}, but {e}; retry Stop/Ensure"),
+                local_after,
+                None,
+                None,
+            );
+        }
+    };
+    let cleanup_note = owner_cleanup_note(&cleanup);
     let port = local_after
         .port()
         .or_else(|| local.port())
@@ -2760,6 +3134,11 @@ fn execute_magpie_stop(ctx: &OpContext, idx: usize, alias: &str) -> OpOutcome {
             OpKind::Ok,
             format!("stopped {label}; plist, wrapper and remote Magpie/provider kept for resume"),
         )
+    };
+    let message = if cleanup.status == "noowner" {
+        message
+    } else {
+        format!("{message} · {cleanup_note}")
     };
     magpie_outcome_with_state(
         ctx,
@@ -2800,6 +3179,16 @@ fn execute_magpie_uninstall(ctx: &OpContext, idx: usize, alias: &str) -> OpOutco
             OpKind::Fail,
             format!("launchctl stop did not stop {label}"),
             after_stop,
+            None,
+            None,
+        );
+    }
+    if let Err(e) = cleanup_remote_owner(ctx, alias, None) {
+        return magpie_failure_with_local(
+            ctx,
+            idx,
+            NetAction::Uninstall,
+            format!("local service stopped, but {e}; LaunchAgent kept for retry"),
             None,
             None,
         );
@@ -2862,6 +3251,64 @@ fn execute_magpie_uninstall(ctx: &OpContext, idx: usize, alias: &str) -> OpOutco
     )
 }
 
+// ------------------------------------------------------------ reconciler --
+
+/// True when the local proxy LaunchAgent has the current wrapper spelling,
+/// the K1 owner helper and a loopback forward to the configured upstream.
+pub fn proxy_plist_current(
+    local: &LocalService,
+    settings: &ProxySettings,
+    alias: &str,
+    wrapper_dir: &Path,
+) -> bool {
+    local.plist.is_some()
+        && local.parse_error.is_none()
+        && local.label == expected_label(settings, alias)
+        && local.owner_helper
+        && has_expected_wrapper_program(local, alias, wrapper_dir)
+        && wrapper_file_ready(NetChannel::Proxy, alias, wrapper_dir)
+        && local.forward.as_ref().is_some_and(|f| {
+            f.upstream == settings.upstream && is_loopback(&f.bind) && f.port >= 1024
+        })
+}
+
+pub fn magpie_plist_current(
+    local: &LocalService,
+    settings: &MagpieSettings,
+    alias: &str,
+    wrapper_dir: &Path,
+) -> bool {
+    magpie_valid_forward(settings, local, alias, wrapper_dir).is_some()
+        && wrapper_file_ready(NetChannel::Magpie, alias, wrapper_dir)
+}
+
+/// Reconciler entry point: same actions as Ensure, but a healthy-looking old
+/// tunnel that is not backed by a current running LaunchAgent is repaired
+/// instead of accepted as "already usable".
+pub fn execute_reconcile(
+    ctx: &OpContext,
+    idx: usize,
+    channel: NetChannel,
+    proxy: Option<&ProxyState>,
+    magpie: Option<&MagpieState>,
+) -> OpOutcome {
+    let alias = ctx.names.get(idx).cloned().unwrap_or_default();
+    match channel {
+        NetChannel::Proxy => {
+            if let Err(e) = validate_alias_and_label(&ctx.settings, &alias) {
+                return OpOutcome::fail(idx, channel, NetAction::Ensure, e);
+            }
+            execute_ensure(ctx, idx, &alias, proxy, true)
+        }
+        NetChannel::Magpie => {
+            if let Err(e) = validate_magpie_alias_and_label(&ctx.magpie, &alias) {
+                return OpOutcome::fail(idx, channel, NetAction::Ensure, e);
+            }
+            execute_magpie_ensure(ctx, idx, &alias, magpie, true)
+        }
+    }
+}
+
 // ------------------------------------------------------------------ tests --
 
 #[cfg(test)]
@@ -2918,7 +3365,10 @@ mod tests {
         let ssh = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{log}"
-cat >/dev/null
+input=$(cat)
+case "$input" in
+  *RS_OWNER_CHANNEL=*) printf 'OWNER\tnoowner\t-\n'; exit 0 ;;
+esac
 case "$*" in
   *"RS_NET_OP='ports'"*)
     if [ -f "{running}" ]; then
@@ -3051,7 +3501,12 @@ exit 0
         local.plist = Some(dir.join("agents/local.remote-state.proxy.host-a.plist"));
         local.forward =
             Some(crate::proxy::parse_forward("127.0.0.1:27896:127.0.0.1:7897").unwrap());
-        local.program = Some(ctx.wrapper_dir.join("ssh-host-a").display().to_string());
+        local.program = Some(
+            ctx.wrapper_dir
+                .join("ssh-proxy-host-a")
+                .display()
+                .to_string(),
+        );
         let plan = plan_action(
             NetAction::Ensure,
             "host-a",
@@ -3124,12 +3579,12 @@ exit 0
         assert!(dir
             .join("agents/local.remote-state.proxy.host-a.plist")
             .is_file());
-        let wrapper = dir.join("bin/ssh-host-a");
+        let wrapper = dir.join("bin/ssh-proxy-host-a");
         let wrapper_text = fs::read_to_string(&wrapper).unwrap();
         assert_eq!(
             wrapper_text,
             format!(
-                "#!/bin/sh\nexec -a ssh-host-a {} \"$@\"\n",
+                "#!/bin/sh\nexec -a ssh-proxy-host-a {} \"$@\"\n",
                 dir.join("ssh").display()
             )
         );
@@ -3220,7 +3675,7 @@ exit 0
         assert!(!dir
             .join("agents/local.remote-state.proxy.host-a.plist")
             .exists());
-        assert!(!dir.join("bin/ssh-host-a").exists());
+        assert!(!dir.join("bin/ssh-proxy-host-a").exists());
         assert_eq!(
             fs::read_to_string(dir.join("remote-state")).unwrap().trim(),
             ""
@@ -3238,7 +3693,7 @@ exit 0
         let outcome = execute(&ctx, 0, NetAction::Ensure, None);
         assert_eq!(outcome.kind, OpKind::Ok, "{}", outcome.message);
         let plist = dir.join("agents/local.remote-state.proxy.host-a.plist");
-        let wrapper = dir.join("bin/ssh-host-a");
+        let wrapper = dir.join("bin/ssh-proxy-host-a");
 
         // Simulate a service created by the earlier direct-ssh installation.
         let direct = fs::read_to_string(&plist).unwrap().replace(
@@ -3296,7 +3751,7 @@ exit 0
         make_fake_local(&dir);
         let ctx = ctx_for(&dir, "host-a");
         fs::create_dir_all(dir.join("bin")).unwrap();
-        let wrapper = dir.join("bin/ssh-host-a");
+        let wrapper = dir.join("bin/ssh-proxy-host-a");
         fs::write(&wrapper, "#!/bin/sh\necho mine\n").unwrap();
 
         let outcome = execute(&ctx, 0, NetAction::Ensure, None);
@@ -3369,6 +3824,8 @@ exit 0
             stderr: None,
             parse_error: None,
             last_error: None,
+            last_exit: None,
+            owner_helper: false,
         };
         let probe = RemoteProbe {
             ssh_error: None,
@@ -3412,6 +3869,8 @@ exit 0
             stderr: None,
             parse_error: None,
             last_error: Some("remote port forwarding failed".into()),
+            last_exit: None,
+            owner_helper: false,
         };
         fs::write(dir.join("remote-state"), "27890\n").unwrap();
         fs::write(dir.join("running"), "27890\n").unwrap();
@@ -3880,10 +4339,57 @@ exit 0
     #[test]
     fn wrapper_script_matches_existing_process_name_convention() {
         let text = render_wrapper("host-a", "/usr/bin/ssh");
-        assert_eq!(text, "#!/bin/sh\nexec -a ssh-host-a /usr/bin/ssh \"$@\"\n");
+        assert_eq!(
+            text,
+            "#!/bin/sh\nexec -a ssh-proxy-host-a /usr/bin/ssh \"$@\"\n"
+        );
         assert!(is_managed_wrapper(&text, "host-a"));
         assert!(!is_managed_wrapper(&text, "host-b"));
         assert!(render_wrapper("host-a", "/opt/my ssh/bin/ssh").contains("'/opt/my ssh/bin/ssh'"));
+    }
+
+    #[test]
+    fn reconcile_current_requires_wrapper_file_owner_helper_and_loopback_forward() {
+        let dir = std::env::temp_dir().join(format!("rs-ops-reconcile-cur-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = ProxySettings::default();
+        let magpie = MagpieSettings::default();
+        let mut local = LocalService::missing(proxy::DEFAULT_LABEL.to_string() + ".host-a");
+        local.status = LocalStatus::Running;
+        local.plist = Some(dir.join("agent.plist"));
+        local.label = format!("{}.host-a", settings.label);
+        local.program = Some(dir.join("ssh-proxy-host-a").display().to_string());
+        local.forward =
+            Some(crate::proxy::parse_forward("127.0.0.1:27890:127.0.0.1:7897").unwrap());
+        local.owner_helper = true;
+        // No wrapper file yet: a loaded old process is not yet durable.
+        assert!(!proxy_plist_current(&local, &settings, "host-a", &dir));
+        fs::write(
+            dir.join("ssh-proxy-host-a"),
+            render_wrapper_for(NetChannel::Proxy, "host-a", "/usr/bin/ssh"),
+        )
+        .unwrap();
+        assert!(proxy_plist_current(&local, &settings, "host-a", &dir));
+        local.owner_helper = false;
+        assert!(!proxy_plist_current(&local, &settings, "host-a", &dir));
+
+        let mut mlocal = local.clone();
+        mlocal.label = format!("{}.host-a", magpie.label);
+        mlocal.program = Some(dir.join("ssh-magpie-host-a").display().to_string());
+        mlocal.forward =
+            Some(crate::proxy::parse_forward("127.0.0.1:34250:127.0.0.1:3425").unwrap());
+        mlocal.owner_helper = true;
+        assert!(!magpie_plist_current(&mlocal, &magpie, "host-a", &dir));
+        fs::write(
+            dir.join("ssh-magpie-host-a"),
+            "#!/bin/sh\nexec -a ssh-magpie-host-a /usr/bin/ssh \"$@\"\n",
+        )
+        .unwrap();
+        assert!(magpie_plist_current(&mlocal, &magpie, "host-a", &dir));
+        mlocal.owner_helper = false;
+        assert!(!magpie_plist_current(&mlocal, &magpie, "host-a", &dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3894,7 +4400,7 @@ exit 0
         let cfg = dir.join("ssh config");
         fs::write(&cfg, "Host host-a\n").unwrap();
         let settings = ProxySettings::default();
-        let wrapper = "/Users/alice/.local/bin/ssh-host-a";
+        let wrapper = "/Users/alice/.local/bin/ssh-proxy-host-a";
         let log_dir = dir.join("logs");
         let xml = render_plist(&settings, "host-a", 27890, wrapper, &cfg, &log_dir).unwrap();
         assert!(xml.contains(&format!("<string>{wrapper}</string>")));
@@ -3908,6 +4414,13 @@ exit 0
         )));
         assert!(xml.contains("<string>-R</string>"));
         assert!(xml.contains("<string>host-a</string>"));
+        // No PTY (`-T`, not old `-NT`), and the trailing remote command is the
+        // K1 owner helper marked for plist-shape detection.
+        assert!(xml.contains("<string>-T</string>"));
+        assert!(!xml.contains("<string>-NT</string>"));
+        assert!(xml.contains("RS_TUNNEL_OWNER=1"));
+        assert!(xml.contains("RS_OWNER_CHANNEL=&apos;proxy&apos;"));
+        assert!(xml.contains("RS_OWNER_PORT=27890"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3944,7 +4457,10 @@ exit 0
         let ssh = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{log}"
-cat >/dev/null
+input=$(cat)
+case "$input" in
+  *RS_OWNER_CHANNEL=*) printf 'OWNER\tnoowner\t-\n'; exit 0 ;;
+esac
 case "$*" in
   *"RS_NET_OP="*)
     printf 'UNEXPECTED remote write/management op\n'

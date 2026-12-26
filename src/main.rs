@@ -4,9 +4,11 @@ mod agent;
 mod agent_ops;
 mod agent_ui;
 mod cli;
+mod embedded_tui;
 mod harness_proxy;
 mod hosts;
 mod json;
+mod keys;
 mod local;
 mod magpie;
 mod model;
@@ -14,8 +16,12 @@ mod net;
 mod probe;
 mod proxy;
 mod proxy_ops;
+mod reconcile;
 mod render;
+mod status;
+mod tunnel_owner;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -35,7 +41,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
+};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -47,7 +56,7 @@ use local::LocalConfig;
 use magpie::{
     LocalGateways, MagpieProbe, MagpieState, ProviderCheck, RemoteState as MagpieRemoteState,
 };
-use model::{Host, Roles, View};
+use model::{host_visible, DomainState, Host, Roles, View};
 use net::NetChannel;
 use probe::{Outcome, SshOpts};
 use proxy::{Health, LocalService, ProxyCounts, ProxyState, RemoteProbe, RemoteState};
@@ -120,12 +129,20 @@ fn footer_fill_rgb(bg: Rgb8, fg: Rgb8) -> Rgb8 {
     contrast_fill_rgb(bg, fg, FOOTER_CONTRAST, 2, 0.08)
 }
 
+struct ThemeFills {
+    selection: Color,
+    footer: Color,
+    palette: embedded_tui::TerminalPalette,
+}
+
 /// Ask the terminal for its actual foreground/background once at startup and
-/// derive both the selected-row fill and the footer band from it. If the
-/// terminal does not answer (old emulator, restricted TTY), both are `None`:
-/// selection falls back to underline + marker and the footer keeps the plain
-/// terminal background instead of guessing fixed colours.
-fn theme_fills() -> Option<(Color, Color)> {
+/// derive both the selected-row fill and the footer band from it. The raw
+/// colours are also kept so embedded remote TUIs can answer their own terminal
+/// colour queries. If the terminal does not answer (old emulator, restricted
+/// TTY), the fills are `None`: selection falls back to underline + marker and
+/// the footer keeps the plain terminal background instead of guessing fixed
+/// colours.
+fn theme_fills() -> Option<ThemeFills> {
     let mut opts = terminal_colorsaurus::QueryOptions::default();
     opts.timeout = Duration::from_millis(400);
     let palette = terminal_colorsaurus::color_palette(opts).ok()?;
@@ -134,7 +151,11 @@ fn theme_fills() -> Option<(Color, Color)> {
     let selection = selection_fill_rgb(bg, fg);
     let footer = footer_fill_rgb(bg, fg);
     let c = |rgb: Rgb8| Color::Rgb(rgb.0, rgb.1, rgb.2);
-    Some((c(selection), c(footer)))
+    Some(ThemeFills {
+        selection: c(selection),
+        footer: c(footer),
+        palette: embedded_tui::TerminalPalette { fg, bg },
+    })
 }
 
 /// Cap the number of probes in flight so opening the tool does not burst every
@@ -240,6 +261,29 @@ fn run(mut cfg: Config) -> Result<i32, String> {
     // stdout (rendering) and stdin (key events) must be a TTY.
     cfg.watch = tty && io::stdin().is_terminal() && !cfg.once && !cfg.json;
 
+    if cfg.reconcile {
+        let names = if cfg.hosts.is_empty() {
+            if cfg.reconcile_install || cfg.reconcile_uninstall {
+                Vec::new()
+            } else {
+                model::order_hosts(hosts::discover(&cfg.ssh_config), &cfg.pin)
+            }
+        } else {
+            cfg.hosts.clone()
+        };
+        let opts = SshOpts {
+            ssh: cfg.ssh.clone(),
+            connect_timeout: cfg.connect_timeout,
+            probe_timeout: cfg.probe_timeout,
+            debug: cfg.debug,
+            control_path: None,
+            gpu: false,
+            procs: false,
+            mem: false,
+        };
+        return reconcile::run(&cfg, &opts, &names);
+    }
+
     let names = if cfg.hosts.is_empty() {
         model::order_hosts(hosts::discover(&cfg.ssh_config), &cfg.pin)
     } else {
@@ -268,8 +312,8 @@ fn run(mut cfg: Config) -> Result<i32, String> {
     let net_view = cfg.view == View::Net && !cfg.check;
     let agent_view = cfg.view == View::Agent && !cfg.check;
     let local_view = net_view || agent_view;
-    let want_disk = !local_view
-        && (cfg.json || !matches!(cfg.view, View::Gpu | View::Free | View::Net | View::Agent));
+    let want_disk =
+        !local_view && (cfg.json || !matches!(cfg.view, View::Gpu | View::Net | View::Agent));
     let want_gpu = !local_view && (cfg.json || cfg.view != View::Data);
     let want_procs = !local_view
         && (cfg.json || (matches!(cfg.view, View::All | View::Gpu) && (cfg.top || cfg.procs)));
@@ -416,23 +460,39 @@ fn collect_once(names: &[String], opts: &SshOpts, disk: bool, local: &LocalConfi
 fn apply(host: &mut Host, o: Outcome) {
     host.tried = true;
     host.probe_ms = o.probe_ms;
-    if o.online {
-        host.online = true;
-        host.error = None;
-        host.info = o.info;
-        host.gpus = o.gpus;
-        host.procs = o.procs;
-        host.sampled_at = Some(Instant::now());
-        if o.disk_fetched {
-            host.fs = o.fs;
-        }
-    } else if o.retryable && host.online {
-        // The gateway refused one new connection (typically MaxStartups on a
-        // busy shared login node). Keep the last good sample and let the stale
-        // marker age it, instead of blanking a host that is still running.
-        host.error = o.error;
-    } else {
+    if !o.online {
         host.mark_offline(o.error.unwrap_or_else(|| "unreachable".into()));
+        return;
+    }
+    host.online = true;
+    host.error = None;
+    host.probe = o.probe;
+    // Replace each domain with this snapshot's data. A domain that answered
+    // keeps its values; one that is unknown/incomplete this time is cleared
+    // rather than showing a stale earlier sample. A domain not asked for in
+    // this view (`Skipped`) keeps whatever the host already has.
+    match host.probe.system {
+        DomainState::Skipped => {}
+        DomainState::Ok | DomainState::Partial => host.info = o.info,
+        _ => host.info = None,
+    }
+    match host.probe.gpu {
+        DomainState::Skipped => {}
+        DomainState::Ok | DomainState::Partial => host.gpus = o.gpus,
+        _ => host.gpus.clear(),
+    }
+    match host.probe.processes {
+        DomainState::Skipped => {}
+        DomainState::Ok | DomainState::Partial => host.procs = o.procs,
+        _ => host.procs.clear(),
+    }
+    match host.probe.storage {
+        DomainState::Ok | DomainState::Partial => host.fs = o.fs,
+        DomainState::Skipped => {}
+        _ => host.fs.clear(),
+    }
+    if host.probe.system.has_data() || host.probe.gpu.has_data() || host.probe.storage.has_data() {
+        host.sampled_at = Some(Instant::now());
     }
 }
 
@@ -706,107 +766,96 @@ struct Verdict {
     text: String,
 }
 
-/// Evaluate the same fit predicates the panel uses. Each requested constraint
-/// must be satisfiable by at least one visible online host/card; multiple flags
-/// are combined with AND (so you can require both a card fit and a pool fit).
+/// Evaluate the same fit predicates the panel uses. Every requested constraint
+/// must be satisfiable by the *same* GPU-capacity-known host: two flags are an
+/// AND, not two independent searches that may resolve on different hosts.
+/// Hosts whose GPU domain is unknown are excluded from a positive result and
+/// reported separately; they never count as a fit.
 fn check_verdict(cfg: &Config, hosts: &[Host]) -> Result<Verdict, String> {
     let online: Vec<&Host> = hosts
         .iter()
         .filter(|h| h.online && model::host_visible(h, &cfg.filter, &cfg.exclude))
         .collect();
-    let mut ok = true;
-    let mut parts: Vec<String> = Vec::new();
-
-    if let Some(need) = cfg.need {
-        let fit_hosts = online
-            .iter()
-            .filter(|h| {
-                model::fit_groups(h, &need, cfg.max_util, cfg.same_model)
-                    .iter()
-                    .any(|g| model::group_fits(g, &need, cfg.max_util))
-            })
-            .count();
-        ok &= fit_hosts > 0;
-        if fit_hosts > 0 {
-            parts.push(format!(
-                "{} on {fit_hosts} host{}",
-                model::need_label(&need),
-                if fit_hosts == 1 { "" } else { "s" }
-            ));
-        } else {
-            let best = online
-                .iter()
-                .flat_map(|h| h.gpus.iter())
-                .filter_map(model::gpu_avail_mib)
-                .max()
-                .unwrap_or(0);
-            parts.push(format!(
-                "{} · best card {}",
-                model::need_label(&need),
-                model::size_mib(best)
-            ));
-        }
+    if cfg.need.is_none() && cfg.total_mib <= 0 && cfg.min_free_mib <= 0 {
+        return Err("--check needs --need, --total or --min-free".into());
     }
+    let known: Vec<&Host> = online
+        .iter()
+        .copied()
+        .filter(|h| h.gpu_capacity_known())
+        .collect();
+    let unknown = online.len() - known.len();
 
-    if cfg.total_mib > 0 {
-        let fit_hosts = online
-            .iter()
-            .filter(|h| {
-                model::total_plan(h, cfg.total_mib, cfg.max_util).available >= cfg.total_mib
-            })
-            .count();
-        ok &= fit_hosts > 0;
-        if fit_hosts > 0 {
-            parts.push(format!(
-                "total {} on {fit_hosts} host{}",
-                model::size_mib(cfg.total_mib),
-                if fit_hosts == 1 { "" } else { "s" }
-            ));
-        } else {
-            let best = online
+    let need_ok = |h: &Host| {
+        cfg.need.is_none_or(|need| {
+            model::fit_groups(h, &need, cfg.max_util, cfg.same_model)
                 .iter()
-                .map(|h| model::total_plan(h, cfg.total_mib, cfg.max_util).available)
-                .max()
-                .unwrap_or(0);
-            parts.push(format!(
-                "total {} · best pool {}",
-                model::size_mib(cfg.total_mib),
-                model::size_mib(best)
-            ));
-        }
-    }
-
-    if cfg.min_free_mib > 0 {
-        let cards = online
-            .iter()
-            .flat_map(|h| h.gpus.iter())
-            .filter(|g| {
+                .any(|g| model::group_fits(g, &need, cfg.max_util))
+        })
+    };
+    let total_ok = |h: &Host| {
+        cfg.total_mib <= 0
+            || model::total_plan(h, cfg.total_mib, cfg.max_util).available >= cfg.total_mib
+    };
+    let min_free_ok = |h: &Host| {
+        cfg.min_free_mib <= 0
+            || h.gpus.iter().any(|g| {
                 !g.shared
                     && g.mem_total > 0
                     && cfg.max_util.is_none_or(|mu| g.util >= 0 && g.util <= mu)
                     && model::gpu_avail_mib(g).unwrap_or(0) >= cfg.min_free_mib
             })
-            .count();
-        ok &= cards > 0;
+    };
+
+    let fit_hosts = known
+        .iter()
+        .filter(|h| need_ok(h) && total_ok(h) && min_free_ok(h))
+        .count();
+    let ok = fit_hosts > 0;
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(need) = cfg.need {
+        let n = known.iter().filter(|h| need_ok(h)).count();
         parts.push(format!(
-            "card ≥{} · {cards}",
-            model::size_mib(cfg.min_free_mib)
+            "{} on {n} host{}",
+            model::need_label(&need),
+            if n == 1 { "" } else { "s" }
         ));
     }
-
-    if parts.is_empty() {
-        return Err("--check needs --need, --total or --min-free".into());
+    if cfg.total_mib > 0 {
+        let n = known.iter().filter(|h| total_ok(h)).count();
+        parts.push(format!(
+            "total {} on {n} host{}",
+            model::size_mib(cfg.total_mib),
+            if n == 1 { "" } else { "s" }
+        ));
     }
-    // The first constraint decides the "fit" word; the rest are details.
-    let prefix = if ok { "fit" } else { "no fit" };
+    if cfg.min_free_mib > 0 {
+        let n = known.iter().filter(|h| min_free_ok(h)).count();
+        parts.push(format!(
+            "card ≥{} on {n} host{}",
+            model::size_mib(cfg.min_free_mib),
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} unknown"));
+    }
+    let prefix = if ok {
+        "fit"
+    } else if known.is_empty() && unknown > 0 {
+        "indeterminate"
+    } else {
+        "no fit"
+    };
     Ok(Verdict {
         fits: ok,
         text: format!("{prefix}  {}", parts.join(" · ")),
     })
 }
 
-fn push_health_counts(line: &mut StyledLine, label: &str, counts: ProxyCounts) {
-    line.push(render::Seg::new("  ·  ", Tone::Faint));
+fn push_health_counts(line: &mut StyledLine, label: &str, counts: ProxyCounts, sep: &str) {
+    line.push(render::Seg::new(sep, Tone::Faint));
     line.push(render::Seg::new(format!("{label} "), Tone::Dim));
     let items: [(String, Tone); 6] = [
         (format!("ok {}", counts.ok), Tone::Green),
@@ -839,6 +888,21 @@ fn push_health_counts(line: &mut StyledLine, label: &str, counts: ProxyCounts) {
     }
 }
 
+/// Ultra-compact count row for 60–79 column terminals: one glyph per core
+/// state, with a dim `–` for absent services. The detailed legend is hidden at
+/// this width, so keep the glyphs self-explanatory through the help overlay.
+fn push_health_counts_ultra(line: &mut StyledLine, label: &str, counts: ProxyCounts, sep: &str) {
+    line.push(render::Seg::new(sep, Tone::Faint));
+    line.push(render::Seg::new(format!("{label} "), Tone::Dim));
+    line.push(render::Seg::new(format!("{}✓", counts.ok), Tone::Green));
+    line.push(render::Seg::new(format!(" {}!", counts.warn), Tone::Yellow));
+    line.push(render::Seg::new(format!(" {}✗", counts.fail), Tone::Red));
+    let missing = counts.unchecked + counts.stopped + counts.missing;
+    if missing > 0 {
+        line.push(render::Seg::new(format!(" {missing}–"), Tone::Dim));
+    }
+}
+
 fn net_title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
     let visible: Vec<&Host> = hosts
         .iter()
@@ -862,19 +926,33 @@ fn net_title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
         magpie_counts.add(mhealth);
     }
     let mut line = StyledLine::new();
+    line.push(render::Seg::new("◆ ", Tone::Accent));
     line.push(render::Seg::new(&cfg.prog, Tone::Bold));
-    line.push(render::Seg::new(
-        format!("  {}", chrono::Local::now().format("%H:%M:%S")),
-        Tone::Dim,
-    ));
-    push_health_counts(&mut line, "proxy", counts);
-    push_health_counts(&mut line, "magpie", magpie_counts);
+    line.push(render::Seg::new("  net", Tone::Accent));
+    let compact = width < 140;
+    let ultra = width < 110;
+    let sep = if compact { " · " } else { "  ·  " };
+    if !compact {
+        line.push(render::Seg::new(
+            format!("  {}", chrono::Local::now().format("%H:%M:%S")),
+            Tone::Dim,
+        ));
+    }
+    if ultra {
+        push_health_counts_ultra(&mut line, "p", counts, sep);
+        push_health_counts_ultra(&mut line, "m", magpie_counts, sep);
+    } else {
+        push_health_counts(&mut line, "proxy", counts, sep);
+        push_health_counts(&mut line, "magpie", magpie_counts, sep);
+    }
     if let Some(p) = cfg.filter.as_deref().filter(|p| !p.trim().is_empty()) {
-        line.push(render::Seg::new(format!("  · filter \"{p}\""), Tone::Dim));
+        line.push(render::Seg::new(sep, Tone::Faint));
+        line.push(render::Seg::new(format!("filter \"{p}\""), Tone::Dim));
     }
     if !cfg.exclude.is_empty() {
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new(
-            format!("  · hide \"{}\"", cfg.exclude.join(",")),
+            format!("hide \"{}\"", cfg.exclude.join(",")),
             Tone::Dim,
         ));
     }
@@ -907,37 +985,61 @@ fn title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
         .collect();
     let online: Vec<&Host> = visible.iter().copied().filter(|h| h.online).collect();
     let mut line = StyledLine::new();
+    line.push(render::Seg::new("◆ ", Tone::Accent));
     line.push(render::Seg::new(&cfg.prog, Tone::Bold));
+    let view_word = match cfg.view {
+        View::All => "all",
+        View::Gpu if cfg.free_rank => "free",
+        View::Gpu => "gpu",
+        View::Data => "data",
+        View::Net => "net",
+        View::Agent => "agent",
+    };
+    let ultra = width < 70;
     line.push(render::Seg::new(
-        format!("  {}", chrono::Local::now().format("%H:%M:%S")),
-        Tone::Dim,
+        format!("{}{view_word}", if ultra { " " } else { "  " }),
+        Tone::Accent,
     ));
-    line.push(render::Seg::new("  ·  ", Tone::Faint));
+    // On medium terminals the timestamp is the first fact to go: the filter,
+    // alert count and host totals are what identify the current page.
+    let compact = width < 120;
+    let sep = if compact { " · " } else { "  ·  " };
+    if !compact {
+        line.push(render::Seg::new(
+            format!("  {}", chrono::Local::now().format("%H:%M:%S")),
+            Tone::Dim,
+        ));
+    }
+    line.push(render::Seg::new(sep, Tone::Faint));
     let online_tone = if online.len() == visible.len() {
         Tone::Green
     } else {
         Tone::Yellow
     };
     line.push(render::Seg::new(
-        format!("{}/{} online", online.len(), visible.len()),
+        format!(
+            "{}/{} {}",
+            online.len(),
+            visible.len(),
+            if ultra { "up" } else { "online" }
+        ),
         online_tone,
     ));
-    let gpus: usize = online.iter().map(|h| h.gpus.len()).sum();
+    let gpus: usize = online
+        .iter()
+        .filter(|h| h.gpu_capacity_known())
+        .map(|h| h.gpus.len())
+        .sum();
     if gpus > 0 {
-        let idle = online
-            .iter()
-            .flat_map(|h| h.gpus.iter())
-            .filter(|g| {
-                model::headroom(g) == model::Headroom::Idle
-                    && !(g.mem_total > 0
-                        && !g.shared
-                        && model::pct_of(g.mem_used.max(0), g.mem_total) >= 90)
-            })
-            .count();
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
-        line.push(render::Seg::new(format!("{gpus} GPUs"), Tone::Dim));
+        let idle: usize = online.iter().map(|h| h.idle_gpus()).sum();
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new(
-            format!("  ·  {idle} idle"),
+            format!("{gpus} {}", if ultra { "GPU" } else { "GPUs" }),
+            Tone::Dim,
+        ));
+        line.push(render::Seg::new(sep, Tone::Faint));
+        line.push(render::Seg::new(
+            format!("{idle} idle"),
             if idle > 0 { Tone::Green } else { Tone::Dim },
         ));
     }
@@ -946,21 +1048,25 @@ fn title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
         .filter(|h| h.fs.iter().any(|f| f.pct() >= 90))
         .count();
     if disk_alerts > 0 {
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
-        line.push(render::Seg::new(
+        line.push(render::Seg::new(sep, Tone::Faint));
+        let alert = if compact {
+            format!("disk! {disk_alerts}")
+        } else {
             format!(
-                "disk≥90% on {disk_alerts} host{}",
+                "disk ≥90% on {disk_alerts} host{}",
                 if disk_alerts == 1 { "" } else { "s" }
-            ),
-            Tone::Red,
-        ));
+            )
+        };
+        line.push(render::Seg::new(alert, Tone::Red));
     }
     if let Some(p) = cfg.filter.as_deref().filter(|p| !p.trim().is_empty()) {
-        line.push(render::Seg::new(format!("  · filter \"{p}\""), Tone::Dim));
+        line.push(render::Seg::new(sep, Tone::Faint));
+        line.push(render::Seg::new(format!("filter \"{p}\""), Tone::Dim));
     }
     if !cfg.exclude.is_empty() {
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new(
-            format!("  · hide \"{}\"", cfg.exclude.join(",")),
+            format!("hide \"{}\"", cfg.exclude.join(",")),
             Tone::Dim,
         ));
     }
@@ -1022,8 +1128,9 @@ fn print_plain(cfg: &Config, hosts: &[Host], roles: &Roles, width: usize, color:
         let _ = writeln!(w, "{}", render::to_ansi(&line, color));
     }
     let legend = match cfg.view {
-        View::All | View::Gpu | View::Free if width >= 80 => Some(render::color_legend()),
-        View::Net if width >= 80 => Some(render::proxy_legend()),
+        View::All | View::Gpu if width >= 80 => Some(render::color_legend_for(width)),
+        View::Data if width >= 70 => Some(render::disk_legend()),
+        View::Net if width >= 80 => Some(render::proxy_legend_for(width)),
         View::Agent if width >= 80 => Some(agent_ui::agent_legend_for(width)),
         _ => None,
     };
@@ -1204,6 +1311,16 @@ struct TuiRequest {
     proxy_port: Option<u16>,
 }
 
+/// Framed interactive installer handoff request: runs a vendor installer on a
+/// remote tty so prompts can be answered in the embedded terminal modal.
+struct InstallRequest {
+    alias: String,
+    id: String,
+    title: &'static str,
+    label: String,
+    script: String,
+}
+
 struct PendingAgentJob {
     idx: usize,
     kind: AgentJobKind,
@@ -1216,10 +1333,14 @@ struct AgentBusy {
     alias: String,
     kind: AgentJobKind,
     started: Instant,
+    /// When the current progress step began; reset on every step change so
+    /// the busy modal shows how long the shown step has been running.
+    step_started: Instant,
     progress: String,
     history: Vec<String>,
-    /// Ctrl-C while busy asks the worker to kill its current SSH child and
-    /// skip later steps; the report then lists what ran and what was skipped.
+    /// Ctrl-X while busy asks the worker to kill its current SSH child (the
+    /// remote runner then stops its process group) and skip later steps; the
+    /// report lists what ran and what was skipped.
     cancel: Arc<AtomicBool>,
 }
 
@@ -1252,15 +1373,29 @@ struct App<'a> {
     total_mib: i64,
     /// Live `/` edit buffer; `Some` while the prompt is open.
     filter_input: Option<String>,
+    /// `?` help overlay.
+    help_open: bool,
+    /// Scroll offset for the active modal / help overlay; reset automatically
+    /// whenever the modal or its stage changes.
+    modal_scroll: u16,
+    /// Fingerprint of the modal/help shown at the last key event.
+    modal_fp: Option<String>,
+    /// Maximum useful scroll offset of the active modal, updated when drawn.
+    modal_scroll_max: Cell<u16>,
+    /// Plain text of the topmost modal captured by the last draw, so Ctrl-C
+    /// copies the smallest visible page instead of the page behind it.
+    modal_copy: RefCell<Option<(String, usize)>>,
     /// Consecutive samples each card has met `need_mib`.
     samples: HashMap<CardKey, u32>,
     /// Cards that have met it for `STABLE_CYCLES` in a row.
     stable: HashSet<CardKey>,
     /// Theme-derived selected-row fill; `None` falls back to underline.
     highlight_bg: Option<Color>,
-    /// Theme-derived footer hint/legend background; `None` keeps the terminal
-    /// background.
+    /// Quiet theme-derived footer band; `None` keeps the terminal background.
     footer_bg: Option<Color>,
+    /// Terminal foreground/background learned at startup, forwarded to remote
+    /// TUIs embedded in the framed modal when they query terminal colours.
+    terminal_palette: Option<embedded_tui::TerminalPalette>,
     notice: Option<(String, Tone, Instant, Duration)>,
     /// Selected visible `(host, channel)` row in the `net` view: each visible
     /// host occupies two consecutive rows (proxy, then magpie).
@@ -1308,6 +1443,10 @@ struct App<'a> {
     harness_req_seq: u64,
     pending_agent: Option<PendingAgentJob>,
     tui_request: Option<TuiRequest>,
+    install_request: Option<InstallRequest>,
+    /// Checked rows / model picks captured when an Apply starts, restored on
+    /// an interactive-installer failure so a retry does not need re-checking.
+    apply_retry_selection: Option<(HashSet<String>, HashMap<String, String>)>,
     /// Monotonic sequence for agent probes, used to discard stale checks after
     /// an operation returns a fresh probe.
     agent_seq: Arc<AtomicU64>,
@@ -1429,9 +1568,13 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
     }));
 
     // Query before entering raw mode; the crate restores the terminal itself.
-    let (highlight_bg, footer_bg) = match theme_fills() {
-        Some((selection, footer)) => (Some(selection), Some(footer)),
-        None => (None, None),
+    let (highlight_bg, footer_bg, terminal_palette) = match theme_fills() {
+        Some(theme) => (
+            Some(theme.selection),
+            Some(theme.footer),
+            Some(theme.palette),
+        ),
+        None => (None, None, None),
     };
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
@@ -1480,10 +1623,16 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
         need_mib: initial_need,
         total_mib: cfg.total_mib,
         filter_input: None,
+        help_open: false,
+        modal_scroll: 0,
+        modal_fp: None,
+        modal_scroll_max: Cell::new(0),
+        modal_copy: RefCell::new(None),
         samples: HashMap::new(),
         stable: HashSet::new(),
         highlight_bg,
         footer_bg,
+        terminal_palette,
         notice: None,
         net_selected: 0,
         net_confirm: None,
@@ -1515,10 +1664,12 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
         harness_req_seq: 0,
         pending_agent: None,
         tui_request: None,
+        install_request: None,
         agent_seq,
         agent_min_seq: vec![0; names.len()],
         host_selected: 0,
         host_scroll: false,
+        apply_retry_selection: None,
     };
 
     let res = watch_loop(
@@ -1555,9 +1706,11 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
     res.map_err(|e| e.to_string())
 }
 
-/// Options for the on-demand resource probe started by a host workspace. The
-/// agent view keeps its normal collector off; the workspace asks for the full
-/// host picture (GPU, memory, processes and disk) only for the inspected host.
+/// Options for the on-demand host probe started by a host workspace. The
+/// workspace asks for the full host picture (GPU, memory, processes and disk)
+/// for the inspected host only. The agent view has no background resource
+/// collector; in other views the collector skips the inspected host while its
+/// workspace is open.
 fn workspace_probe_opts(app: &App) -> SshOpts {
     let mut opts = app.opts.clone();
     opts.gpu = true;
@@ -1661,6 +1814,28 @@ fn maybe_start_workspace_agent_probe(app: &mut App, tx: &Sender<Msg>) {
         let at = chrono::Local::now().format("%H:%M:%S").to_string();
         let _ = tx.send(Msg::AgentRemote(idx, seq, Box::new(probe), at));
     });
+}
+
+/// Mouse wheel scrolling follows the visible layer: the topmost modal/help
+/// scrolls its own body (clamped to its measured maximum) instead of moving
+/// the list hidden behind it.
+fn handle_mouse_scroll(app: &mut App, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    let modal = app.help_open || (!modal_fingerprint(app).is_empty() && app.filter_input.is_none());
+    if modal {
+        let max = app.modal_scroll_max.get();
+        app.modal_scroll = if delta > 0 {
+            app.modal_scroll.saturating_add(delta as u16).min(max)
+        } else {
+            app.modal_scroll.saturating_sub(delta.unsigned_abs() as u16)
+        };
+    } else if delta > 0 {
+        app.scroll = app.scroll.saturating_add(delta as u16);
+    } else {
+        app.scroll = app.scroll.saturating_sub(delta.unsigned_abs() as u16);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1770,6 +1945,9 @@ fn watch_loop(
                 Msg::AgentProgress(i, msg) => {
                     if let Some(b) = app.agent_busy.as_mut() {
                         if b.idx == i {
+                            if b.progress != *msg {
+                                b.step_started = Instant::now();
+                            }
                             if b.history.last().map(String::as_str) != Some(msg.as_str()) {
                                 b.history.push(msg.clone());
                                 if b.history.len() > 4 {
@@ -1831,6 +2009,16 @@ fn watch_loop(
                             agent_refresh,
                         )?;
                     }
+                    if let Some(req) = app.install_request.take() {
+                        run_install_handoff(
+                            terminal,
+                            app,
+                            req,
+                            force_refresh,
+                            proxy_refresh,
+                            agent_refresh,
+                        )?;
+                    }
                     if quit {
                         stop.store(true, Ordering::Relaxed);
                         return Ok(());
@@ -1838,8 +2026,8 @@ fn watch_loop(
                 }
                 Event::Resize(_, _) => {}
                 Event::Mouse(m) => match m.kind {
-                    MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_add(3),
-                    MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => handle_mouse_scroll(app, 3),
+                    MouseEventKind::ScrollUp => handle_mouse_scroll(app, -3),
                     _ => {}
                 },
                 _ => {}
@@ -1962,15 +2150,143 @@ fn start_pending_op(app: &mut App, tx: &Sender<Msg>) {
     });
 }
 
+/// Identifies the modal/help currently on screen. Whenever this changes (a
+/// new dialog opens, a stage advances or the report replaces the busy view),
+/// the shared modal scroll offset resets to the top.
+fn modal_fingerprint(app: &App) -> String {
+    if app.help_open {
+        return "help".into();
+    }
+    if let Some(c) = &app.net_confirm {
+        return format!(
+            "net-confirm:{}:{}:{}",
+            c.idx,
+            c.channel.index(),
+            c.action.verb()
+        );
+    }
+    if let Some(b) = &app.net_busy {
+        return format!(
+            "net-busy:{}:{}:{}",
+            b.idx,
+            b.channel.index(),
+            b.action.verb()
+        );
+    }
+    if let Some(c) = &app.agent_confirm {
+        return format!("agent-confirm:{}", c.idx);
+    }
+    if let Some(p) = &app.agent_model_picker {
+        // Selection changes redraw the same short list; they must not reset
+        // the modal scroll or the highlighted option can disappear below the
+        // viewport.
+        return format!("model:{}", p.agent_id);
+    }
+    if let Some(m) = &app.agent_key_menu {
+        return format!(
+            "key-menu:{:?}:{}:{}:{}",
+            m.stage, m.selected, m.removing, m.loading
+        );
+    }
+    if let Some(c) = &app.agent_tui_confirm {
+        return format!("tui-confirm:{}", c.alias);
+    }
+    if let Some(c) = &app.agent_update_confirm {
+        return format!("update-confirm:{}", c.idx);
+    }
+    if let Some(p) = &app.harness_proxy_panel {
+        return format!(
+            "harness-panel:{}:{}:{}:{}",
+            p.idx,
+            p.loading,
+            p.selected,
+            p.probe.is_some()
+        );
+    }
+    if let Some(c) = &app.harness_proxy_confirm {
+        return format!(
+            "harness-confirm:{}:{}:{}",
+            c.alias,
+            c.set.len(),
+            c.remove.len()
+        );
+    }
+    if let Some(r) = &app.agent_report {
+        return format!(
+            "report:{}:{}:{}",
+            r.title,
+            r.steps.len(),
+            r.retry_installs.len()
+        );
+    }
+    if let Some(b) = &app.agent_busy {
+        return format!("agent-busy:{}:{}", b.idx, b.kind.verb());
+    }
+    String::new()
+}
+
 fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let fp = modal_fingerprint(app);
+    if app.modal_fp.as_deref() != Some(fp.as_str()) {
+        app.modal_fp = Some(fp);
+        app.modal_scroll = 0;
+    }
+    // Global clipboard key: copy the smallest page currently on screen (the
+    // topmost modal/help captured by the last draw, else the active workspace
+    // tab or top-level view). Never quits or cancels an operation.
+    if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        app.copy_current_page_notice();
+        return false;
+    }
+    // Global quit key, except where `q` is literal text input (filter box,
+    // any editable form field, gateway key name/secret).
+    if !ctrl && k.code == KeyCode::Char('q') && !app.text_input_active() {
+        return true;
+    }
+    if app.help_open {
+        let max = app.modal_scroll_max.get();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => {
+                app.help_open = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.modal_scroll = app.modal_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.modal_scroll = app.modal_scroll.saturating_add(1).min(max);
+            }
+            KeyCode::PageUp => {
+                app.modal_scroll = app.modal_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                app.modal_scroll = app.modal_scroll.saturating_add(8).min(max);
+            }
+            KeyCode::Home | KeyCode::Char('g') => app.modal_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => app.modal_scroll = max,
+            _ => {}
+        }
+        return false;
+    }
+    if !modal_fingerprint(app).is_empty()
+        && app.filter_input.is_none()
+        && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown)
+    {
+        let max = app.modal_scroll_max.get();
+        app.modal_scroll = if k.code == KeyCode::PageDown {
+            app.modal_scroll.saturating_add(8).min(max)
+        } else {
+            app.modal_scroll.saturating_sub(8)
+        };
+        return false;
+    }
     if app.agent_busy.is_some() {
-        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        if ctrl && matches!(k.code, KeyCode::Char('x') | KeyCode::Char('X')) {
             if let Some(busy) = app.agent_busy.as_mut() {
                 if !busy.cancel.swap(true, Ordering::Relaxed) {
                     busy.progress =
-                        "cancelling… (stopping the local SSH client; a remote step may still finish; report follows)"
-                            .into();
+                        "cancelling… (stopping the remote command; report follows)".into();
+                    busy.step_started = Instant::now();
                 }
             }
         }
@@ -1980,14 +2296,14 @@ fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
         return false;
     }
     if app.agent_report.is_some() {
-        // After a failure the report is self-contained (errors + manual
-        // continuation). Ctrl-C leaves the TUI immediately so the user can
-        // finish manually; Enter/Esc/q only close the modal.
-        if ctrl && k.code == KeyCode::Char('c') {
-            return true;
-        }
-        if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
-            app.agent_report = None;
+        // The report is self-contained (errors + manual continuation):
+        // Ctrl-C copies it, Esc/Enter go back to the previous page, q quits,
+        // and `i` re-runs the first failed installer in a framed remote tty
+        // so vendor prompts can be answered interactively.
+        match k.code {
+            KeyCode::Enter | KeyCode::Esc => app.agent_report = None,
+            KeyCode::Char('i') => app.request_retry_install(),
+            _ => {}
         }
         return false;
     }
@@ -2096,12 +2412,31 @@ fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
     if app.filter_input.is_some() {
         return handle_filter_key(app, k, ctrl);
     }
-    // The workspace is a full screen over whatever host list opened it, so its
-    // keys take precedence over view-specific selection and shortcuts.
-    if app.workspace.is_some() && handle_workspace_key(app, k, tx) {
+    if !ctrl && k.code == KeyCode::Char('?') && !app.text_input_active() {
+        app.help_open = true;
+        app.modal_scroll = 0;
+        app.modal_scroll_max.set(0);
         return false;
     }
-    if app.workspace.is_none() && matches!(app.cfg.view, View::All | View::Gpu) {
+    // The workspace is a full screen over whatever host list opened it, so its
+    // keys take precedence over view-specific selection and shortcuts. Keys
+    // not claimed by the active tab are consumed here: only the workspace's
+    // own scroll keys run, never the root view's selection/need/action keys.
+    if app.workspace.is_some() {
+        if handle_workspace_key(app, k, tx) {
+            return false;
+        }
+        if !ctrl && k.code == KeyCode::Char('/') {
+            app.filter_input = Some(app.cfg.filter.clone().unwrap_or_default());
+            return false;
+        }
+        handle_workspace_scroll_key(app, k);
+        return false;
+    }
+    if app.workspace.is_none()
+        && matches!(app.cfg.view, View::All | View::Gpu)
+        && !(app.cfg.view == View::Gpu && app.cfg.free_rank)
+    {
         match k.code {
             KeyCode::Down | KeyCode::Char('j') => {
                 app.move_host_selection(1);
@@ -2223,11 +2558,12 @@ fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
         }
     }
     match k.code {
-        KeyCode::Char('q') | KeyCode::Esc => return true,
+        // q quits globally at the top of handle_key. Esc reaches here only
+        // when no modal/help/filter/workspace consumed it above, i.e. on the
+        // root page: there is nowhere to go back to, so Esc quits too.
         KeyCode::Char('/') if !ctrl => {
             app.filter_input = Some(app.cfg.filter.clone().unwrap_or_default());
         }
-        KeyCode::Char('c') | KeyCode::Char('C') if ctrl => app.copy_panel_notice(),
         KeyCode::Char('+') | KeyCode::Char('=')
             if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
         {
@@ -2255,14 +2591,13 @@ fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
         KeyCode::Home | KeyCode::Char('g') => app.scroll = 0,
         KeyCode::End | KeyCode::Char('G') => app.scroll = u16::MAX,
         KeyCode::Char('s')
-            if app.workspace.is_none()
-                && !matches!(app.cfg.view, View::Free | View::Net | View::Agent) =>
+            if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
         {
             app.sort_free = !app.sort_free
         }
         _ => {}
     }
-    false
+    k.code == KeyCode::Esc
 }
 
 /// The `/` prompt is a small line editor. Enter commits, Esc throws the edit
@@ -2516,6 +2851,13 @@ fn handle_key_menu_key(app: &mut App, k: KeyEvent, ctrl: bool, tx: &Sender<Msg>)
     }
 }
 
+/// Keep the selected model option inside the modal viewport. The two fact
+/// lines and blank before the option list occupy three rows; the small margin
+/// keeps one neighbour visible above the selection.
+fn model_picker_scroll(selected: usize) -> u16 {
+    selected.saturating_sub(4).min(u16::MAX as usize) as u16
+}
+
 fn handle_model_picker_key(app: &mut App, k: KeyEvent) {
     let Some(picker) = app.agent_model_picker.as_ref() else {
         return;
@@ -2529,11 +2871,25 @@ fn handle_model_picker_key(app: &mut App, k: KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => {
             if let Some(p) = app.agent_model_picker.as_mut() {
                 p.selected = p.selected.saturating_sub(1);
+                app.modal_scroll = model_picker_scroll(p.selected);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if let Some(p) = app.agent_model_picker.as_mut() {
                 p.selected = (p.selected + 1).min(options.len().saturating_sub(1));
+                app.modal_scroll = model_picker_scroll(p.selected);
+            }
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            if let Some(p) = app.agent_model_picker.as_mut() {
+                p.selected = 0;
+                app.modal_scroll = 0;
+            }
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            if let Some(p) = app.agent_model_picker.as_mut() {
+                p.selected = options.len().saturating_sub(1);
+                app.modal_scroll = model_picker_scroll(p.selected);
             }
         }
         KeyCode::Enter => {
@@ -2573,6 +2929,20 @@ fn switch_workspace_tab(app: &mut App, tab: WorkspaceTab) {
                 app.harness_proxy_confirm = None;
             }
         }
+    }
+}
+
+/// Scroll keys for workspace tabs whose content exceeds the viewport. Only
+/// keys the active tab did not claim reach this helper.
+fn handle_workspace_scroll_key(app: &mut App, k: KeyEvent) {
+    match k.code {
+        KeyCode::Down | KeyCode::Char('j') => app.scroll = app.scroll.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => app.scroll = app.scroll.saturating_sub(1),
+        KeyCode::PageDown | KeyCode::Char(' ') => app.scroll = app.scroll.saturating_add(10),
+        KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
+        KeyCode::Home | KeyCode::Char('g') => app.scroll = 0,
+        KeyCode::End | KeyCode::Char('G') => app.scroll = u16::MAX,
+        _ => {}
     }
 }
 
@@ -2662,50 +3032,56 @@ fn handle_workspace_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') => {
+                let max_ch = NetChannel::ALL.len().saturating_sub(1);
                 if let Some(ws) = app.workspace.as_mut() {
-                    ws.selected_channel = (sel_chan + 1).min(NetChannel::ALL.len() - 1);
+                    ws.selected_channel = (sel_chan + 1).min(max_ch);
                 }
                 true
             }
             KeyCode::Char('i') | KeyCode::Enter => {
-                app.request_net_action_for(
-                    idx,
-                    NetChannel::ALL[sel_chan.min(1)],
-                    NetAction::Ensure,
-                );
+                let ch = NetChannel::ALL[sel_chan.min(NetChannel::ALL.len() - 1)];
+                app.request_net_action_for(idx, ch, NetAction::Ensure);
                 true
             }
             KeyCode::Char('s') => {
-                app.request_net_action_for(idx, NetChannel::ALL[sel_chan.min(1)], NetAction::Stop);
+                let ch = NetChannel::ALL[sel_chan.min(NetChannel::ALL.len() - 1)];
+                app.request_net_action_for(idx, ch, NetAction::Stop);
                 true
             }
             KeyCode::Char('u') => {
-                app.request_net_action_for(
-                    idx,
-                    NetChannel::ALL[sel_chan.min(1)],
-                    NetAction::Uninstall,
-                );
+                let ch = NetChannel::ALL[sel_chan.min(NetChannel::ALL.len() - 1)];
+                app.request_net_action_for(idx, ch, NetAction::Uninstall);
                 true
             }
             _ => false,
         },
         WorkspaceTab::Agent => match k.code {
             KeyCode::Up => {
+                let count = app.workspace_agent_rows().len();
+                let cur = sel_agent.min(count.saturating_sub(1));
                 if let Some(ws) = app.workspace.as_mut() {
-                    ws.selected_agent = sel_agent.saturating_sub(1);
+                    ws.selected_agent = cur.saturating_sub(1);
                 }
                 true
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let count = app.workspace_agent_rows().len().max(1);
+                let count = app.workspace_agent_rows().len();
+                let cur = sel_agent.min(count.saturating_sub(1));
                 if let Some(ws) = app.workspace.as_mut() {
-                    ws.selected_agent = (sel_agent + 1).min(count.saturating_sub(1));
+                    ws.selected_agent = if count == 0 {
+                        0
+                    } else {
+                        (cur + 1).min(count - 1)
+                    };
                 }
                 true
             }
             KeyCode::Char(' ') => {
                 let rows = app.workspace_agent_rows();
                 let sel = sel_agent.min(rows.len().saturating_sub(1));
+                if let Some(ws) = app.workspace.as_mut() {
+                    ws.selected_agent = sel;
+                }
                 if let Some(row) = rows.get(sel) {
                     let id = row.id.clone();
                     if app.agent_checked.contains(&id) {
@@ -2738,6 +3114,10 @@ fn handle_workspace_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
             }
             KeyCode::Char('p') => {
                 app.open_harness_proxy_panel(tx);
+                true
+            }
+            KeyCode::Char('i') => {
+                app.request_interactive_install();
                 true
             }
             _ => false,
@@ -3056,9 +3436,21 @@ fn finish_agent_done(
         AgentJobKind::HarnessProxy => {}
     }
     let key_retained = app.agent_key.is_some();
+    let restore_selection = kind == AgentJobKind::Apply && !ok && !report.retry_installs.is_empty();
+    let saved_selection = app.apply_retry_selection.take();
     if kind != AgentJobKind::HarnessProxy {
-        app.agent_checked.clear();
-        app.agent_models.clear();
+        if restore_selection {
+            if let Some((checked, models)) = saved_selection {
+                app.agent_checked = checked;
+                app.agent_models = models;
+            } else {
+                app.agent_checked.clear();
+                app.agent_models.clear();
+            }
+        } else {
+            app.agent_checked.clear();
+            app.agent_models.clear();
+        }
     }
     let alias = app
         .hosts
@@ -3167,12 +3559,19 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
         alias: alias.clone(),
         kind,
         started: Instant::now(),
+        step_started: Instant::now(),
         progress: "starting…".into(),
         history: Vec::new(),
         cancel: cancel.clone(),
     });
     // Checkboxes and model picks are transient and the key secret moves into
-    // the worker only.
+    // the worker only. Keep an Apply snapshot so a failed installer that
+    // offers an interactive retry can restore the selection for the next try.
+    app.apply_retry_selection = if kind == AgentJobKind::Apply {
+        Some((app.agent_checked.clone(), app.agent_models.clone()))
+    } else {
+        None
+    };
     app.agent_checked.clear();
     app.agent_models.clear();
     let tx_thread = tx.clone();
@@ -3216,6 +3615,7 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                     )
                 } else {
                     AgentReport {
+                        retry_installs: Vec::new(),
                         title: format!("Harness proxy · {alias}"),
                         steps: vec![Step {
                             ok: false,
@@ -3270,6 +3670,7 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                             outcome = Some(o);
                             if let Some(msg) = failure {
                                 early = Some(AgentReport {
+                                    retry_installs: Vec::new(),
                                     title: format!("Apply · {alias}"),
                                     steps: vec![Step {
                                         ok: false,
@@ -3288,6 +3689,7 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                         }
                         Err(e) => {
                             early = Some(AgentReport {
+                                retry_installs: Vec::new(),
                                 title: format!("Apply · {alias}"),
                                 steps: vec![Step {
                                     ok: false,
@@ -3307,10 +3709,11 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                 }
                 if cancel.load(Ordering::Relaxed) && early.is_none() {
                     early = Some(AgentReport {
+                        retry_installs: Vec::new(),
                         title: format!("Apply · {alias}"),
                         steps: vec![Step {
                             ok: false,
-                            text: "Cancelled by Ctrl-C before Magpie/provider changes".into(),
+                            text: "Cancelled by Ctrl-X before Magpie/provider changes".into(),
                         }],
                         manual: agent_ops::manual_apply_guide(
                             tunnel_port,
@@ -3330,10 +3733,11 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                     if cancel.load(Ordering::Relaxed) {
                         final_probe = Some(before.clone());
                         AgentReport {
+                            retry_installs: Vec::new(),
                             title: format!("Apply · {alias}"),
                             steps: vec![Step {
                                 ok: false,
-                                text: "Cancelled by Ctrl-C before making remote changes".into(),
+                                text: "Cancelled by Ctrl-X before making remote changes".into(),
                             }],
                             manual: agent_ops::manual_apply_guide(
                                 tunnel_port,
@@ -3354,6 +3758,7 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                         );
                         final_probe = Some(before);
                         AgentReport {
+                            retry_installs: Vec::new(),
                             title: format!("Apply · {alias}"),
                             steps: vec![Step {
                                 ok: false,
@@ -3387,6 +3792,7 @@ fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
                         };
                         match key_res {
                             Err(e) => AgentReport {
+                                retry_installs: Vec::new(),
                                 title: format!("Apply · {alias}"),
                                 steps: vec![Step {
                                     ok: false,
@@ -3554,53 +3960,85 @@ fn agent_title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
         }
     }
     let mut line = StyledLine::new();
+    line.push(render::Seg::new("◆ ", Tone::Accent));
     line.push(render::Seg::new(&cfg.prog, Tone::Bold));
+    line.push(render::Seg::new("  agent", Tone::Accent));
+    let compact = width < 140;
+    let ultra = width < 70;
+    let very_narrow = width < 100;
+    let sep = if compact { " · " } else { "  ·  " };
+    if !compact {
+        line.push(render::Seg::new(
+            format!("  {}", chrono::Local::now().format("%H:%M:%S")),
+            Tone::Dim,
+        ));
+    }
+    line.push(render::Seg::new(sep, Tone::Faint));
     line.push(render::Seg::new(
-        format!("  {}", chrono::Local::now().format("%H:%M:%S")),
-        Tone::Dim,
-    ));
-    line.push(render::Seg::new("  ·  ", Tone::Faint));
-    line.push(render::Seg::new(
-        format!("{total} host{}", if total == 1 { "" } else { "s" }),
+        if ultra {
+            format!("{total}h")
+        } else {
+            format!("{total} host{}", if total == 1 { "" } else { "s" })
+        },
         Tone::Dim,
     ));
     if with_data == 0 && total > 0 {
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new("checking…", Tone::Dim));
-    } else {
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
+    } else if ultra {
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new(
-            format!("magpie {installed}/{total} installed"),
+            format!("magpie {installed}/{total}"),
             Tone::Dim,
         ));
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
-        line.push(render::Seg::new(
-            format!("{running} running"),
-            if running > 0 { Tone::Green } else { Tone::Dim },
-        ));
-        line.push(render::Seg::new("  ·  ", Tone::Faint));
-        line.push(render::Seg::new(
-            format!("{provider_ready} provider ready"),
-            if provider_ready == total && total > 0 {
-                Tone::Green
-            } else {
-                Tone::Dim
-            },
-        ));
         if issues > 0 {
-            line.push(render::Seg::new("  ·  ", Tone::Faint));
+            line.push(render::Seg::new(sep, Tone::Faint));
+            line.push(render::Seg::new(format!("{issues}!"), Tone::Yellow));
+        }
+    } else {
+        line.push(render::Seg::new(sep, Tone::Faint));
+        line.push(render::Seg::new(
+            format!("magpie {installed}/{total}"),
+            Tone::Dim,
+        ));
+        if !very_narrow {
+            line.push(render::Seg::new(sep, Tone::Faint));
             line.push(render::Seg::new(
-                format!("{issues} need attention"),
+                format!("{running} running"),
+                if running > 0 { Tone::Green } else { Tone::Dim },
+            ));
+        }
+        if !compact {
+            line.push(render::Seg::new(sep, Tone::Faint));
+            line.push(render::Seg::new(
+                format!("{provider_ready} provider ready"),
+                if provider_ready == total && total > 0 {
+                    Tone::Green
+                } else {
+                    Tone::Dim
+                },
+            ));
+        }
+        if issues > 0 {
+            line.push(render::Seg::new(sep, Tone::Faint));
+            line.push(render::Seg::new(
+                if very_narrow {
+                    format!("{issues}!")
+                } else {
+                    format!("{issues} need attention")
+                },
                 Tone::Yellow,
             ));
         }
     }
     if let Some(p) = cfg.filter.as_deref().filter(|p| !p.trim().is_empty()) {
-        line.push(render::Seg::new(format!("  · filter \"{p}\""), Tone::Dim));
+        line.push(render::Seg::new(sep, Tone::Faint));
+        line.push(render::Seg::new(format!("filter \"{p}\""), Tone::Dim));
     }
     if !cfg.exclude.is_empty() {
+        line.push(render::Seg::new(sep, Tone::Faint));
         line.push(render::Seg::new(
-            format!("  · hide \"{}\"", cfg.exclude.join(",")),
+            format!("hide \"{}\"", cfg.exclude.join(",")),
             Tone::Dim,
         ));
     }
@@ -3625,28 +4063,18 @@ fn run_tui_handoff(
     proxy_refresh: &Arc<AtomicBool>,
     agent_refresh: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    );
-    let _ = terminal.show_cursor();
-    let _ = io::stdout().flush();
-    let res = agent_ops::run_magpie_tui(
-        &app.opts,
-        &req.alias,
-        req.program.as_deref(),
-        req.proxy_port,
-    );
-    let _ = enable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    );
-    let _ = terminal.hide_cursor();
-    let _ = terminal.clear();
+    let spec = embedded_tui::TuiSpec {
+        title: "magpie tui",
+        alias: req.alias.clone(),
+        program: app.opts.ssh.clone(),
+        args: agent_ops::magpie_tui_args(
+            &app.opts,
+            &req.alias,
+            req.program.as_deref(),
+            req.proxy_port,
+        ),
+    };
+    let res = embedded_tui::run(terminal, &spec, app.terminal_palette)?;
     let (msg, tone) = match res {
         Ok(()) => (format!("{}: magpie tui closed", req.alias), Tone::Green),
         Err(e) => (format!("{}: {e}", req.alias), Tone::Red),
@@ -3655,6 +4083,68 @@ fn run_tui_handoff(
     force_refresh.store(true, Ordering::Relaxed);
     proxy_refresh.store(true, Ordering::Relaxed);
     agent_refresh.store(true, Ordering::Relaxed);
+    if app.workspace.is_some() {
+        // Outside the agent board there is no agent watch thread; arm the
+        // workspace's on-demand agent probe so closing the TUI refreshes the
+        // host that was just inspected. In the agent board the refresh flag
+        // above makes the watch thread re-probe every host.
+        if app.cfg.view != View::Agent {
+            app.workspace_agent_due = true;
+        }
+    }
+    Ok(())
+}
+
+/// Run a failed CLI installer (or a workspace Agent `i` request) inside the
+/// framed PTY modal on a remote tty. Vendor installers can then show prompts
+/// and wait for answers; on close, refresh host state and drop the retry entry
+/// once the remote command exited cleanly (or was closed with Ctrl-]).
+fn run_install_handoff(
+    terminal: &mut ratatui::Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    req: InstallRequest,
+    force_refresh: &Arc<AtomicBool>,
+    proxy_refresh: &Arc<AtomicBool>,
+    agent_refresh: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let args = agent_ops::interactive_install_args(&app.opts, &req.alias, &req.script);
+    let spec = embedded_tui::TuiSpec {
+        title: req.title,
+        alias: req.alias.clone(),
+        program: app.opts.ssh.clone(),
+        args,
+    };
+    let res = embedded_tui::run(terminal, &spec, app.terminal_palette)?;
+    let succeeded = res.is_ok();
+    let (msg, tone) = match res {
+        Ok(()) => (
+            format!(
+                "{}: {} interactive installer closed — state refreshed; close this report and press a to Apply again",
+                req.alias, req.label
+            ),
+            Tone::Green,
+        ),
+        Err(e) => (
+            format!("{}: {e} — state refreshed; press i in the report to retry interactively", req.alias),
+            Tone::Red,
+        ),
+    };
+    app.notice = Some((msg, tone, Instant::now(), Duration::from_secs(10)));
+    force_refresh.store(true, Ordering::Relaxed);
+    proxy_refresh.store(true, Ordering::Relaxed);
+    agent_refresh.store(true, Ordering::Relaxed);
+    if app.workspace.is_some() {
+        app.workspace_probe_due = true;
+        app.workspace_probe_last = None;
+        app.workspace_agent_due = true;
+    }
+    if succeeded {
+        if let Some(report) = app.agent_report.as_mut() {
+            if let Some(pos) = report.retry_installs.iter().position(|r| r.id == req.id) {
+                report.retry_installs.remove(pos);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3802,6 +4292,12 @@ impl App<'_> {
             .map(|(i, _)| i)
             .collect();
         if visible.is_empty() {
+            self.notice = Some((
+                "no visible hosts: adjust or clear the filter first".into(),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
             return;
         }
         self.clamp_net_selection();
@@ -3935,13 +4431,66 @@ impl App<'_> {
         self.open_workspace_tab(idx, tab);
     }
 
+    #[cfg(test)]
+    fn open_workspace(&mut self, idx: usize) {
+        self.open_workspace_tab(idx, WorkspaceTab::Agent);
+    }
+
+    fn open_workspace_tab(&mut self, idx: usize, tab: WorkspaceTab) {
+        self.workspace = Some(AgentWorkspace {
+            idx,
+            tab,
+            selected_agent: 0,
+            selected_channel: 0,
+        });
+        self.workspace_probe_due = true;
+        self.workspace_probe_last = None;
+        self.workspace_agent_due = true;
+        self.workspace_skip.store(idx, Ordering::Relaxed);
+        self.agent_checked.clear();
+        self.agent_models.clear();
+        self.apply_retry_selection = None;
+        self.agent_key = None;
+        self.agent_model_picker = None;
+        self.agent_confirm = None;
+        self.agent_tui_confirm = None;
+        self.agent_update_confirm = None;
+        self.harness_proxy_panel = None;
+        self.harness_proxy_confirm = None;
+        self.scroll = 0;
+    }
+
+    fn close_workspace(&mut self) {
+        self.workspace = None;
+        self.workspace_probe_due = false;
+        self.workspace_probe_last = None;
+        self.workspace_agent_due = false;
+        self.workspace_skip.store(usize::MAX, Ordering::Relaxed);
+        self.agent_checked.clear();
+        self.agent_models.clear();
+        self.apply_retry_selection = None;
+        self.agent_key = None;
+        self.agent_model_picker = None;
+        self.agent_confirm = None;
+        self.agent_tui_confirm = None;
+        self.agent_update_confirm = None;
+        self.harness_proxy_panel = None;
+        self.harness_proxy_confirm = None;
+        self.scroll = 0;
+    }
+
+    fn workspace_host(&self) -> Option<(usize, &Host)> {
+        let ws = self.workspace.as_ref()?;
+        self.hosts.get(ws.idx).map(|h| (ws.idx, h))
+    }
+
     /// Visible hosts in the host-resource views (online or offline): an
     /// offline host can still be inspected in its workspace.
     fn host_indices(&self) -> Vec<usize> {
         self.hosts
             .iter()
             .enumerate()
-            .filter(|(_, h)| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
+            .filter(|(_, h)| host_visible(h, &self.cfg.filter, &self.cfg.exclude))
             .map(|(i, _)| i)
             .collect()
     }
@@ -3985,57 +4534,6 @@ impl App<'_> {
             return;
         };
         self.open_workspace_tab(idx, WorkspaceTab::Overview);
-    }
-
-    #[cfg(test)]
-    fn open_workspace(&mut self, idx: usize) {
-        self.open_workspace_tab(idx, WorkspaceTab::Agent);
-    }
-
-    fn open_workspace_tab(&mut self, idx: usize, tab: WorkspaceTab) {
-        self.workspace = Some(AgentWorkspace {
-            idx,
-            tab,
-            selected_agent: 0,
-            selected_channel: 0,
-        });
-        self.workspace_probe_due = true;
-        self.workspace_probe_last = None;
-        self.workspace_agent_due = true;
-        self.workspace_skip.store(idx, Ordering::Relaxed);
-        self.agent_checked.clear();
-        self.agent_models.clear();
-        self.agent_key = None;
-        self.agent_model_picker = None;
-        self.agent_confirm = None;
-        self.agent_tui_confirm = None;
-        self.agent_update_confirm = None;
-        self.harness_proxy_panel = None;
-        self.harness_proxy_confirm = None;
-        self.scroll = 0;
-    }
-
-    fn close_workspace(&mut self) {
-        self.workspace = None;
-        self.workspace_probe_due = false;
-        self.workspace_probe_last = None;
-        self.workspace_agent_due = false;
-        self.workspace_skip.store(usize::MAX, Ordering::Relaxed);
-        self.agent_checked.clear();
-        self.agent_models.clear();
-        self.agent_key = None;
-        self.agent_model_picker = None;
-        self.agent_confirm = None;
-        self.agent_tui_confirm = None;
-        self.agent_update_confirm = None;
-        self.harness_proxy_panel = None;
-        self.harness_proxy_confirm = None;
-        self.scroll = 0;
-    }
-
-    fn workspace_host(&self) -> Option<(usize, &Host)> {
-        let ws = self.workspace.as_ref()?;
-        self.hosts.get(ws.idx).map(|h| (ws.idx, h))
     }
 
     fn probe_for_workspace(&self) -> Option<AgentProbe> {
@@ -4109,14 +4607,10 @@ impl App<'_> {
     }
 
     fn request_apply(&mut self, tx: &Sender<Msg>) {
-        let Some((idx, probe)) = self.workspace_host().and_then(|(i, h)| {
-            h.agent
-                .as_ref()?
-                .last
-                .clone()
-                .filter(|p| p.ssh_error.is_none())
-                .map(|p| (i, p))
-        }) else {
+        let Some((idx, alias, probe)) = self
+            .workspace_host()
+            .and_then(|(i, h)| Some((i, h.label(), h.agent.as_ref()?.last.clone()?)))
+        else {
             self.notice = Some((
                 "no agent data yet: wait for the probe or press r".into(),
                 Tone::Yellow,
@@ -4125,6 +4619,15 @@ impl App<'_> {
             ));
             return;
         };
+        if let Some(err) = probe.ssh_error.clone() {
+            self.notice = Some((
+                format!("{alias}: agent probe failed: {err}"),
+                Tone::Red,
+                Instant::now(),
+                Duration::from_secs(6),
+            ));
+            return;
+        }
         let needs_key = matches!(probe.provider, ProviderCheck::Missing) || !probe.provider_key_set;
         if needs_key && self.agent_key.is_none() {
             self.open_key_menu(true, tx);
@@ -4140,25 +4643,34 @@ impl App<'_> {
         let Some((_, h)) = self.workspace_host() else {
             return;
         };
+        let alias = h.label();
         let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) else {
+            self.notice = Some((
+                format!("{alias}: no agent data yet — wait for the probe or press r"),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
             return;
         };
-        if probe.ssh_error.is_some() {
+        if let Some(err) = probe.ssh_error.clone() {
+            self.notice = Some((
+                format!("{alias}: agent probe failed: {err}"),
+                Tone::Red,
+                Instant::now(),
+                Duration::from_secs(6),
+            ));
             return;
         }
         if !probe.installed() {
             self.notice = Some((
-                format!(
-                    "{}: Magpie is not installed yet (press a to Apply)",
-                    h.label()
-                ),
+                format!("{alias}: Magpie is not installed yet (press a to Apply)"),
                 Tone::Yellow,
                 Instant::now(),
                 Duration::from_secs(5),
             ));
             return;
         }
-        let alias = h.label();
         let program = probe.magpie_bin.clone();
         let proxy_port = agent_ui::usable_proxy_port(h, &self.cfg);
         if !probe.daemon_active() {
@@ -4176,32 +4688,125 @@ impl App<'_> {
         }
     }
 
+    /// Workspace Agent tab `i`: run the selected core agent's official
+    /// installer in the framed interactive terminal modal.
+    fn request_interactive_install(&mut self) {
+        let Some((_, h)) = self.workspace_host() else {
+            return;
+        };
+        let alias = h.label();
+        let rows = self.workspace_agent_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let sel = self
+            .workspace
+            .as_ref()
+            .map(|w| w.selected_agent)
+            .unwrap_or(0);
+        let row = &rows[sel.min(rows.len() - 1)];
+        let id = row.id.clone();
+        let label = row.display_name();
+        if id == "agy" || !agent::is_core_agent(&id) {
+            self.notice = Some((
+                format!(
+                    "{label}: no automated interactive installer; install manually and refresh"
+                ),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(6),
+            ));
+            return;
+        }
+        let proxy_port = agent_ui::usable_proxy_port(h, &self.cfg);
+        match agent_ops::script_install_agent_interactive(&id, proxy_port) {
+            Ok(script) => {
+                self.install_request = Some(InstallRequest {
+                    alias,
+                    title: agent_ops::interactive_install_title(&id),
+                    id,
+                    label,
+                    script,
+                });
+            }
+            Err(e) => {
+                self.notice = Some((
+                    format!("{alias}: {e}"),
+                    Tone::Yellow,
+                    Instant::now(),
+                    Duration::from_secs(6),
+                ));
+            }
+        }
+    }
+
+    /// Report modal `i`: run the first failed installer interactively.
+    fn request_retry_install(&mut self) {
+        let Some((_, h)) = self.workspace_host() else {
+            self.notice = Some((
+                "open the host workspace to run its installer interactively".into(),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
+            return;
+        };
+        let alias = h.label();
+        let Some(retry) = self
+            .agent_report
+            .as_ref()
+            .and_then(|r| r.retry_installs.first().cloned())
+        else {
+            self.notice = Some((
+                "no failed installer available to run interactively".into(),
+                Tone::Dim,
+                Instant::now(),
+                Duration::from_secs(4),
+            ));
+            return;
+        };
+        self.install_request = Some(InstallRequest {
+            alias,
+            title: agent_ops::interactive_install_title(&retry.id),
+            id: retry.id,
+            label: retry.label,
+            script: retry.script,
+        });
+    }
+
     fn request_update(&mut self) {
         let Some((idx, h)) = self.workspace_host() else {
             return;
         };
-        let installed = h
-            .agent
-            .as_ref()
-            .and_then(|s| s.last.as_ref())
-            .filter(|p| p.ssh_error.is_none())
-            .is_some_and(|p| p.installed());
-        if !installed {
+        let alias = h.label();
+        let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) else {
             self.notice = Some((
-                format!(
-                    "{}: Magpie is not installed yet (press a to Apply)",
-                    h.label()
-                ),
+                format!("{alias}: no agent data yet — wait for the probe or press r"),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
+            return;
+        };
+        if let Some(err) = probe.ssh_error.clone() {
+            self.notice = Some((
+                format!("{alias}: agent probe failed: {err}"),
+                Tone::Red,
+                Instant::now(),
+                Duration::from_secs(6),
+            ));
+            return;
+        }
+        if !probe.installed() {
+            self.notice = Some((
+                format!("{alias}: Magpie is not installed yet (press a to Apply)"),
                 Tone::Yellow,
                 Instant::now(),
                 Duration::from_secs(5),
             ));
             return;
         }
-        self.agent_update_confirm = Some(AgentUpdateConfirm {
-            idx,
-            alias: h.label(),
-        });
+        self.agent_update_confirm = Some(AgentUpdateConfirm { idx, alias });
     }
 
     fn model_options(&self, agent_id: &str) -> Vec<Option<String>> {
@@ -4244,6 +4849,7 @@ impl App<'_> {
             agent_name,
             selected,
         });
+        self.modal_scroll = model_picker_scroll(selected);
     }
 
     fn change_need(&mut self, delta: i64) {
@@ -4305,8 +4911,8 @@ impl App<'_> {
         self.stable.retain(|k| k.0 != alias || seen.contains(&k.1));
     }
 
-    fn copy_panel_notice(&mut self) {
-        let (text, lines) = self.panel_text();
+    fn copy_current_page_notice(&mut self) {
+        let (text, lines) = self.current_page_text();
         self.notice = Some(match set_clipboard(&text) {
             Ok(()) => (
                 format!("copied {lines} lines"),
@@ -4321,6 +4927,31 @@ impl App<'_> {
                 Duration::from_secs(3),
             ),
         });
+    }
+
+    /// The smallest visible page as plain text: the topmost modal captured by
+    /// the last draw (help, confirmations, reports, …), or
+    /// the active workspace tab / top-level view behind it.
+    fn current_page_text(&self) -> (String, usize) {
+        if let Some(captured) = self.modal_copy.borrow().clone() {
+            return captured;
+        }
+        self.panel_text()
+    }
+
+    /// Whether a text field owns printable keys right now, so `q` is literal
+    /// input there instead of the global quit key.
+    fn text_input_active(&self) -> bool {
+        if self.filter_input.is_some() {
+            return true;
+        }
+        self.agent_key_menu.as_ref().is_some_and(|m| {
+            !m.removing
+                && matches!(
+                    m.stage,
+                    KeyMenuStage::CustomName | KeyMenuStage::PasteSecret
+                )
+        })
     }
 
     /// The panel body as plain text, without offline hosts and without the
@@ -4532,7 +5163,7 @@ fn collector(
     workspace_skip: Arc<AtomicUsize>,
 ) {
     let n = names.len();
-    let want_disk = !matches!(cfg.view, View::Gpu | View::Free | View::Net);
+    let want_disk = !matches!(cfg.view, View::Gpu | View::Net);
     let born = Instant::now();
     let mut slots: Vec<HostSlot> = (0..n)
         .map(|i| HostSlot {
@@ -4570,7 +5201,7 @@ fn collector(
             slots[i].in_flight = false;
             if o.online {
                 slots[i].fail_streak = 0;
-                if o.disk_fetched {
+                if o.probe.storage.has_data() {
                     slots[i].disk_at = Some(Instant::now());
                 }
                 // Keep a slow host below ~50% duty cycle instead of probing it
@@ -4803,22 +5434,63 @@ fn net_watch_thread(
     }
 }
 
+/// Pick the legend that belongs to the active surface. A host workspace's Net
+/// tab must show the proxy legend even when the underlying list view was
+/// `agent`, and the Data tab gets disk thresholds instead of GPU bars.
+fn legend_for(app: &App, width: usize) -> Option<StyledLine> {
+    if width < 70 {
+        return None;
+    }
+    if let Some(ws) = &app.workspace {
+        return match ws.tab {
+            WorkspaceTab::Overview | WorkspaceTab::Gpu => Some(render::color_legend_for(width)),
+            WorkspaceTab::Data => Some(render::disk_legend()),
+            WorkspaceTab::Net => Some(render::proxy_legend_for(width)),
+            WorkspaceTab::Agent => Some(agent_ui::agent_legend_for(width)),
+        };
+    }
+    match app.cfg.view {
+        View::All | View::Gpu => Some(render::color_legend_for(width)),
+        View::Data => Some(render::disk_legend()),
+        View::Net => Some(render::proxy_legend_for(width)),
+        View::Agent => Some(agent_ui::agent_legend_for(width)),
+    }
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let width = app
         .cfg
         .width
         .map(|w| w as usize)
-        .unwrap_or(area.width as usize);
+        .unwrap_or(area.width as usize)
+        .min(area.width as usize);
     app.width = width;
-    let show_legend = matches!(
-        app.cfg.view,
-        View::All | View::Gpu | View::Free | View::Net | View::Agent
-    ) && width >= 80;
+    let legend = legend_for(app, width);
+    let chrome_hidden = app.help_open || !modal_fingerprint(app).is_empty();
+    let show_legend = legend.is_some() && !chrome_hidden;
+    let notice_line = active_notice(app).map(|(msg, tone)| {
+        let mut l = StyledLine::new();
+        l.push(render::Seg::new(msg, tone));
+        render::clip_to_width(&mut l, width);
+        tui_line(&l)
+    });
+    let has_notice = notice_line.is_some();
+    // The notice replaces the legend for its short lifetime instead of adding
+    // another row: the body keeps the same height and does not jump every time
+    // an operation reports back.
+    let base_foot = if chrome_hidden {
+        0
+    } else if show_legend || has_notice {
+        2
+    } else {
+        1
+    };
+    let foot_h = base_foot;
     let [title_area, body_area, foot_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(if show_legend { 2 } else { 1 }),
+        Constraint::Length(foot_h),
     ])
     .areas(area);
 
@@ -4828,40 +5500,59 @@ fn draw(f: &mut Frame, app: &mut App) {
     };
     f.render_widget(Paragraph::new(tui_line(&title)), title_area);
 
-    let (mut body, net_span) = if let Some(ws) = app.workspace.clone() {
-        workspace_lines(app, &ws)
-    } else if app.cfg.view == View::Net {
-        app.clamp_net_selection();
-        let view = render::build_net_view(&app.hosts, &app.cfg, width, Some(app.net_selected));
-        (view.lines, view.selected)
-    } else if app.cfg.view == View::Agent {
-        let n = app.visible_host_indices().len();
-        if n > 0 && app.agent_selected >= n {
-            app.agent_selected = n - 1;
-        }
-        let sel = if n == 0 {
-            None
-        } else {
-            Some(app.agent_selected)
-        };
-        let view = agent_ui::build_agent_view(&app.hosts, &app.cfg, width, sel);
-        (view.lines, view.selected)
+    // Reserve the last column for a persistent scrollbar. The content is laid
+    // out for that inner width (panels and tables included), while the title,
+    // footer and modals continue to use the full terminal width.
+    let scrollbar_visible = width >= 48 && area.height >= 8;
+    let body_width = if scrollbar_visible {
+        width.saturating_sub(1)
     } else {
-        (
-            render::build(
-                app.cfg.view,
-                &app.hosts,
-                &app.cfg,
-                app.roles,
-                width,
-                app.sort_free,
-                &app.stable,
-                app.total_mib,
-            ),
-            None,
-        )
+        width
     };
-    if app.workspace.is_none() && matches!(app.cfg.view, View::All | View::Gpu) {
+    let (mut body, net_span) = {
+        let full_width = app.width;
+        app.width = body_width;
+        let built = if let Some(ws) = app.workspace.clone() {
+            workspace_lines(app, &ws)
+        } else if app.cfg.view == View::Net {
+            app.clamp_net_selection();
+            let view =
+                render::build_net_view(&app.hosts, &app.cfg, body_width, Some(app.net_selected));
+            (view.lines, view.selected)
+        } else if app.cfg.view == View::Agent {
+            let n = app.visible_host_indices().len();
+            if n > 0 && app.agent_selected >= n {
+                app.agent_selected = n - 1;
+            }
+            let sel = if n == 0 {
+                None
+            } else {
+                Some(app.agent_selected)
+            };
+            let view = agent_ui::build_agent_view(&app.hosts, &app.cfg, body_width, sel);
+            (view.lines, view.selected)
+        } else {
+            (
+                render::build(
+                    app.cfg.view,
+                    &app.hosts,
+                    &app.cfg,
+                    app.roles,
+                    body_width,
+                    app.sort_free,
+                    &app.stable,
+                    app.total_mib,
+                ),
+                None,
+            )
+        };
+        app.width = full_width;
+        built
+    };
+    if app.workspace.is_none()
+        && matches!(app.cfg.view, View::All | View::Gpu)
+        && !(app.cfg.view == View::Gpu && app.cfg.free_rank)
+    {
         if let Some(alias) = app.selected_host_alias() {
             if let Some(pos) = body
                 .iter()
@@ -4888,8 +5579,8 @@ fn draw(f: &mut Frame, app: &mut App) {
             let mut line = tui_line(l);
             if l.highlight {
                 let used: usize = l.segs.iter().map(|s| s.width()).sum();
-                if used < width {
-                    line.spans.push(Span::raw(" ".repeat(width - used)));
+                if used < body_width {
+                    line.spans.push(Span::raw(" ".repeat(body_width - used)));
                 }
                 let style = if let Some(bg) = app.highlight_bg {
                     Style::default().bg(bg)
@@ -4918,57 +5609,109 @@ fn draw(f: &mut Frame, app: &mut App) {
     if app.scroll > max_scroll {
         app.scroll = max_scroll;
     }
+    let content_len = lines.len();
     let para = Paragraph::new(lines).scroll((app.scroll, 0));
     f.render_widget(para, body_area);
-
-    let mut foot = vec![tui_line(&footer(app))];
-    if show_legend {
-        let legend = match app.cfg.view {
-            View::Net => render::proxy_legend(),
-            View::Agent => agent_ui::agent_legend_for(width),
-            _ => render::color_legend(),
+    if scrollbar_visible && max_scroll > 0 {
+        let bar_area = Rect {
+            x: body_area.x + body_width as u16,
+            y: body_area.y,
+            width: 1,
+            height: body_area.height,
         };
-        foot.push(tui_line(&legend));
+        let mut state = ScrollbarState::new(content_len)
+            .position(app.scroll as usize)
+            .viewport_content_length(body_area.height as usize);
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(Some("↑"))
+            .end_symbol(Some("↓"))
+            .track_symbol(Some("│"))
+            .thumb_symbol("█")
+            .thumb_style(style(Tone::Accent))
+            .track_style(style(Tone::Faint))
+            .begin_style(style(Tone::Dim))
+            .end_style(style(Tone::Dim));
+        f.render_stateful_widget(bar, bar_area, &mut state);
     }
-    let foot_style = app
-        .footer_bg
-        .map(|bg| Style::default().bg(bg))
-        .unwrap_or_default();
-    f.render_widget(Paragraph::new(foot).style(foot_style), foot_area);
 
+    if !chrome_hidden {
+        let mut foot = Vec::new();
+        if let Some(notice) = notice_line {
+            foot.push(notice);
+        } else if show_legend {
+            if let Some(legend) = legend {
+                foot.push(tui_line(&legend));
+            }
+        }
+        foot.push(tui_line(&footer(app)));
+        let foot_style = app
+            .footer_bg
+            .map(|bg| Style::default().bg(bg))
+            .unwrap_or_default();
+        f.render_widget(Paragraph::new(foot).style(foot_style), foot_area);
+    }
+
+    *app.modal_copy.borrow_mut() = None;
+    let mv = ModalView {
+        scroll: app.modal_scroll,
+        max: &app.modal_scroll_max,
+        copy: &app.modal_copy,
+    };
     if let Some(confirm) = &app.net_confirm {
-        draw_confirm(f, area, confirm);
+        draw_confirm(f, area, confirm, mv);
     }
     if let Some(busy) = &app.net_busy {
-        draw_busy(f, area, busy);
+        draw_busy(f, area, busy, mv);
     }
     if let Some(confirm) = &app.agent_confirm {
-        draw_agent_confirm(f, area, confirm, app);
+        draw_agent_confirm(f, area, confirm, app, mv);
     }
     if let Some(picker) = &app.agent_model_picker {
-        draw_agent_model_picker(f, area, picker, app);
+        draw_agent_model_picker(f, area, picker, app, mv);
     }
     if let Some(menu) = &app.agent_key_menu {
-        draw_agent_key_menu(f, area, menu, app);
+        draw_agent_key_menu(f, area, menu, app, mv);
     }
     if let Some(c) = &app.agent_tui_confirm {
-        draw_agent_tui_confirm(f, area, c);
+        draw_agent_tui_confirm(f, area, c, mv);
     }
     if let Some(c) = &app.agent_update_confirm {
-        draw_agent_update_confirm(f, area, c, app);
+        draw_agent_update_confirm(f, area, c, app, mv);
     }
     if let Some(panel) = &app.harness_proxy_panel {
-        draw_harness_proxy_panel(f, area, panel, app);
+        draw_harness_proxy_panel(f, area, panel, app, mv);
     }
     if let Some(c) = &app.harness_proxy_confirm {
-        draw_harness_proxy_confirm(f, area, c);
+        draw_harness_proxy_confirm(f, area, c, mv);
     }
     if let Some(report) = &app.agent_report {
-        draw_agent_report(f, area, report);
+        draw_agent_report(f, area, report, mv);
     }
     if let Some(busy) = &app.agent_busy {
-        draw_agent_busy(f, area, busy);
+        draw_agent_busy(f, area, busy, mv);
     }
+    if app.help_open {
+        let tab = app.workspace.as_ref().map(|w| w.tab);
+        let body: Vec<Line<'static>> = keys::help_lines(
+            app.cfg.view,
+            app.cfg.free_rank,
+            tab,
+            width.saturating_sub(4).clamp(24, 96).saturating_sub(2),
+        )
+        .iter()
+        .map(tui_line)
+        .collect();
+        let footer = modal_line(vec![(
+            "↑↓ / PgUp PgDn scroll · Esc close · Ctrl-C copy · q quit",
+            Tone::Accent,
+        )]);
+        let title = match tab {
+            Some(t) => format!("help · {}", t.label()),
+            None => "help".into(),
+        };
+        draw_lines_modal(f, area, title, body, Some(footer), mv);
+    }
+    let _ = mv;
 }
 
 fn workspace_loading_line(probing: bool) -> StyledLine {
@@ -5010,37 +5753,59 @@ fn workspace_lines(app: &App, ws: &AgentWorkspace) -> (Vec<StyledLine>, Option<(
                 agent_ui::workspace_header(host, ws.tab, app.width),
                 StyledLine::new(),
             ];
-            let mut local = agent_ui::local_gateways_line(&app.cfg);
-            agent_ui::clip_lines(std::slice::from_mut(&mut local), app.width);
-            lines.push(local);
-            lines.push(StyledLine::new());
             if host.online {
-                lines.extend(render::workspace_overview_lines(
-                    host,
-                    &app.cfg,
-                    app.roles,
-                    app.width,
-                    app.total_mib,
+                let cards = render::workspace_stat_cards(host, &app.cfg, app.width);
+                if !cards.is_empty() {
+                    lines.extend(cards);
+                    lines.push(StyledLine::new());
+                }
+                lines.push(render::section_heading("status", app.width));
+                let readiness = status::host_readiness(host, &app.cfg);
+                lines.extend(status::wrap_labelled("status", readiness.segs, app.width));
+                for w in &readiness.warnings {
+                    lines.extend(status::wrap_labelled(
+                        "! note",
+                        vec![render::Seg::new(w.clone(), Tone::Yellow)],
+                        app.width,
+                    ));
+                }
+                if !agent_ui::local_gateways_ok(&app.cfg) {
+                    let mut local = agent_ui::local_gateways_line(&app.cfg);
+                    agent_ui::clip_lines(std::slice::from_mut(&mut local), app.width);
+                    lines.push(local);
+                }
+                lines.push(StyledLine::new());
+
+                lines.push(render::section_heading("host", app.width));
+                lines.extend(render::workspace_host_lines(
+                    host, &app.cfg, app.roles, app.width,
                 ));
+                lines.push(StyledLine::new());
+
+                let agent_lines =
+                    agent_ui::build_workspace_overview_agent(host, &app.cfg, app.width);
+                if !agent_lines.is_empty() {
+                    lines.push(render::section_heading("agent", app.width));
+                    lines.extend(agent_lines);
+                }
             } else {
+                lines.push(render::section_heading("status", app.width));
                 lines.extend(workspace_resource_lines(app, host, ws.idx));
+                let agent_lines =
+                    agent_ui::build_workspace_overview_agent(host, &app.cfg, app.width);
+                if !agent_lines.is_empty() {
+                    lines.push(StyledLine::new());
+                    lines.push(render::section_heading("agent", app.width));
+                    lines.extend(agent_lines);
+                }
             }
-            lines.extend(agent_ui::build_workspace_overview_agent(
-                host, &app.cfg, app.width,
-            ));
-            lines.push(StyledLine::new());
-            let mut hint = StyledLine::new();
-            hint.push(render::Seg::new(
-                "  g gpu · d data · n net · a agent · Tab/←→ or 1-5 switch · r refresh · Esc back",
-                Tone::Dim,
-            ));
-            lines.push(hint);
             (lines, None)
         }
         WorkspaceTab::Gpu => {
             let mut lines = vec![
                 agent_ui::workspace_header(host, ws.tab, app.width),
                 StyledLine::new(),
+                render::section_heading("gpu", app.width),
             ];
             if host.online {
                 lines.push(render::workspace_gpu_summary_line(
@@ -5067,6 +5832,7 @@ fn workspace_lines(app: &App, ws: &AgentWorkspace) -> (Vec<StyledLine>, Option<(
             let mut lines = vec![
                 agent_ui::workspace_header(host, ws.tab, app.width),
                 StyledLine::new(),
+                render::section_heading("storage", app.width),
             ];
             if host.online {
                 lines.extend(render::build_workspace_data(host, app.roles, app.width));
@@ -5079,12 +5845,17 @@ fn workspace_lines(app: &App, ws: &AgentWorkspace) -> (Vec<StyledLine>, Option<(
             let mut lines = vec![
                 agent_ui::workspace_header(host, ws.tab, app.width),
                 StyledLine::new(),
+                render::section_heading("network", app.width),
+                StyledLine::new(),
             ];
             let view = render::build_workspace_net(
                 host,
                 &app.cfg,
                 app.width,
-                Some(ws.selected_channel.min(NetChannel::ALL.len() - 1)),
+                Some(
+                    ws.selected_channel
+                        .min(NetChannel::ALL.len().saturating_sub(1)),
+                ),
             );
             let offset = lines.len();
             lines.extend(view.lines);
@@ -5119,7 +5890,7 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn draw_confirm(f: &mut Frame, area: Rect, confirm: &NetConfirm) {
+fn draw_confirm(f: &mut Frame, area: Rect, confirm: &NetConfirm, mv: ModalView<'_>) {
     let plan = &confirm.plan;
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
@@ -5151,49 +5922,23 @@ fn draw_confirm(f: &mut Frame, area: Rect, confirm: &NetConfirm) {
             style(Tone::Yellow),
         )));
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Enter confirm  ·  Esc cancel",
-        style(Tone::Accent),
-    )));
-
-    let modal_w = area
-        .width
-        .saturating_sub(4)
-        .clamp(24, 84)
-        .min(area.width.max(1));
-    let inner_w = modal_w.saturating_sub(2).max(1) as usize;
-    let wrapped: usize = lines
-        .iter()
-        .map(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            text.width().max(1).div_ceil(inner_w)
-        })
-        .sum();
-    let modal_h = (wrapped as u16 + 2).min(area.height.max(1));
-    let rect = centered_rect(area, modal_w, modal_h);
-    f.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(style(Tone::Accent))
-        .title(Span::styled(
-            format!(
-                " {} · {} · {} ",
-                confirm.channel.label(),
-                plan.title,
-                confirm.alias
-            ),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(block);
-    f.render_widget(para, rect);
+    let footer = modal_line(vec![("Enter confirm  ·  Esc cancel", Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!(
+            "{} · {} · {}",
+            confirm.channel.label(),
+            plan.title,
+            confirm.alias
+        ),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_busy(f: &mut Frame, area: Rect, busy: &NetBusy) {
+fn draw_busy(f: &mut Frame, area: Rect, busy: &NetBusy, mv: ModalView<'_>) {
     let frames = ['|', '/', '-', '\\'];
     let frame = frames[((busy.started.elapsed().as_millis() / 120) as usize) % frames.len()];
     let lines = vec![
@@ -5212,60 +5957,156 @@ fn draw_busy(f: &mut Frame, area: Rect, busy: &NetBusy) {
             style(Tone::Accent),
         )),
         Line::from(Span::styled(
-            "keys are locked until this finishes",
+            "Esc stays locked until this finishes; Ctrl-C copies this page; q quits",
             style(Tone::Dim),
         )),
     ];
-    let modal_w = area
-        .width
-        .saturating_sub(4)
-        .clamp(24, 68)
-        .min(area.width.max(1));
-    let modal_h = 7.min(area.height.max(1));
-    let rect = centered_rect(area, modal_w, modal_h);
-    f.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(style(Tone::Accent))
-        .title(Span::styled(
-            format!(" {} operation ", busy.channel.label()),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    f.render_widget(Paragraph::new(lines).block(block), rect);
+    let footer = modal_line(vec![("Esc locked · Ctrl-C copy · q quit", Tone::Dim)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("{} operation", busy.channel.label()),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_lines_modal(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>>) {
+#[derive(Clone, Copy)]
+struct ModalView<'a> {
+    scroll: u16,
+    max: &'a Cell<u16>,
+    copy: &'a RefCell<Option<(String, usize)>>,
+}
+
+fn wrapped_height(lines: &[Line<'static>], inner_w: usize) -> usize {
+    // Word-wrap can produce more rows than ceil(text_width / inner_w) because
+    // it never splits words at a boundary. Simulate the greedy word wrap so
+    // the last modal rows are reachable with End/PgDn.
+    let width = inner_w.max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if text.is_empty() {
+                return 1;
+            }
+            let trimmed = text.trim_start_matches(' ');
+            let leading = text[..text.len() - trimmed.len()].width();
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            if words.is_empty() {
+                return 1;
+            }
+            let min_rows = (leading
+                + words.iter().map(|w| w.width()).sum::<usize>()
+                + words.len().saturating_sub(1))
+            .div_ceil(width)
+            .max(1);
+            let mut rows = 1usize;
+            let mut col = leading.min(width);
+            for (i, word) in words.iter().enumerate() {
+                let mut w = word.width();
+                let sep = usize::from(i > 0);
+                if col > 0 && col + sep + w > width {
+                    rows += 1;
+                    col = 0;
+                } else if col > 0 {
+                    col += sep;
+                }
+                while w > width {
+                    rows += 1;
+                    w -= width;
+                }
+                if col + w > width {
+                    rows += 1;
+                    col = 0;
+                }
+                col += w;
+            }
+            rows.max(min_rows)
+        })
+        .sum()
+}
+
+/// Shared modal renderer. The body scrolls; the footer key hints stay pinned
+/// at the bottom and are never pushed off-screen by long confirmations,
+/// manual-continuation guides or reports. `PgUp`/`PgDn` scroll when the body
+/// overflows, and the title shows `more ↑/↓` so clipped content is obvious.
+fn draw_lines_modal(
+    f: &mut Frame,
+    area: Rect,
+    title: String,
+    lines: Vec<Line<'static>>,
+    footer: Option<Line<'static>>,
+    mv: ModalView<'_>,
+) {
+    *mv.copy.borrow_mut() = Some(modal_copy_text(&title, &lines));
     let modal_w = area
         .width
         .saturating_sub(4)
         .clamp(24, 96)
         .min(area.width.max(1));
-    let inner_w = modal_w.saturating_sub(2).max(1) as usize;
-    let wrapped: usize = lines
-        .iter()
-        .map(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            text.width().max(1).div_ceil(inner_w)
-        })
-        .sum();
-    let modal_h = (wrapped as u16 + 2).min(area.height.max(1));
+    let content_w = modal_w.saturating_sub(2).max(1) as usize;
+    let body_rows = wrapped_height(&lines, content_w);
+    let footer_rows = footer
+        .as_ref()
+        .map(|f| wrapped_height(std::slice::from_ref(f), content_w).min(3))
+        .unwrap_or(0);
+    let desired = body_rows + footer_rows + 2;
+    let modal_h = desired.min(area.height.max(1) as usize).max(1) as u16;
+    let inner_h = modal_h.saturating_sub(2) as usize;
+    let footer_h = footer_rows.min(inner_h);
+    let body_h = inner_h.saturating_sub(footer_h);
+    let max_scroll = body_rows.saturating_sub(body_h).min(u16::MAX as usize) as u16;
+    mv.max.set(max_scroll);
+    let scroll = mv.scroll.min(max_scroll);
+    let indicator = match (scroll > 0, scroll < max_scroll) {
+        (false, true) => " · more ↓ (PgDn)",
+        (true, true) => " · more ↑↓ (PgUp/PgDn)",
+        (true, false) => " · more ↑ (PgUp)",
+        (false, false) => "",
+    };
     let rect = centered_rect(area, modal_w, modal_h);
     f.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(style(Tone::Accent))
         .title(Span::styled(
-            format!(" {title} "),
+            format!(" {title}{indicator} "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ));
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(block);
-    f.render_widget(para, rect);
+    f.render_widget(block, rect);
+    let inner = Rect {
+        x: rect.x + 1,
+        y: rect.y + 1,
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+    if body_h > 0 && inner.height > 0 {
+        let body_area = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: body_h.min(inner.height as usize) as u16,
+        };
+        let para = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0));
+        f.render_widget(para, body_area);
+    }
+    if let (Some(footer), true) = (footer, footer_h > 0 && inner.height > 0) {
+        let footer_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height.saturating_sub(footer_h as u16),
+            width: inner.width,
+            height: footer_h.min(inner.height as usize) as u16,
+        };
+        let para = Paragraph::new(vec![footer]).wrap(Wrap { trim: false });
+        f.render_widget(para, footer_area);
+    }
 }
 
 fn modal_line(segs: Vec<(&str, Tone)>) -> Line<'static> {
@@ -5276,7 +6117,58 @@ fn modal_line(segs: Vec<(&str, Tone)>) -> Line<'static> {
     )
 }
 
-fn draw_agent_confirm(f: &mut Frame, area: Rect, confirm: &AgentConfirm, app: &App) {
+/// One modal body line as plain text for Ctrl-C: selection markers are
+/// screen-only chrome and stripped, everything else keeps its spacing.
+fn modal_copy_line(line: &Line<'_>) -> String {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let trimmed = text.trim_start_matches(' ');
+    let indent = text.len() - trimmed.len();
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("▸ ") {
+        format!("{}{}", &text[..indent], rest)
+    } else {
+        text
+    };
+    cleaned
+        .trim_end()
+        .trim_end_matches('▏')
+        .trim_end()
+        .to_string()
+}
+
+/// Plain text for the topmost modal (title + body, without key-hint footer).
+fn modal_copy_text(title: &str, lines: &[Line<'_>]) -> (String, usize) {
+    let mut out = String::new();
+    if !title.trim().is_empty() {
+        out.push_str(title.trim());
+        out.push_str("\n\n");
+    }
+    let mut count = 0usize;
+    for line in lines {
+        let text = modal_copy_line(line);
+        if text.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(&text);
+            out.push('\n');
+            count += 1;
+        }
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, count)
+}
+
+fn draw_agent_confirm(
+    f: &mut Frame,
+    area: Rect,
+    confirm: &AgentConfirm,
+    app: &App,
+    mv: ModalView<'_>,
+) {
     let Some(host) = app.hosts.get(confirm.idx) else {
         return;
     };
@@ -5451,16 +6343,15 @@ fn draw_agent_confirm(f: &mut Frame, area: Rect, confirm: &AgentConfirm, app: &A
         "network downloads use https only with TLS 1.2+; Apply is not transactional and retry is idempotent",
         Tone::Dim,
     )]));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
+    let footer = modal_line(vec![(
         if proxy_eligible.is_empty() {
             "Enter apply  ·  Esc cancel"
         } else {
             "Enter apply  ·  p toggle proxy prompt  ·  Esc cancel"
         },
-        style(Tone::Accent),
-    )));
-    draw_lines_modal(f, area, format!("apply · {alias}"), lines);
+        Tone::Accent,
+    )]);
+    draw_lines_modal(f, area, format!("apply · {alias}"), lines, Some(footer), mv);
 }
 
 fn harness_state_visual(state: &harness_proxy::ProxyRowState) -> (&'static str, Tone, String) {
@@ -5475,7 +6366,13 @@ fn harness_state_visual(state: &harness_proxy::ProxyRowState) -> (&'static str, 
     }
 }
 
-fn draw_harness_proxy_panel(f: &mut Frame, area: Rect, panel: &HarnessProxyPanel, app: &App) {
+fn draw_harness_proxy_panel(
+    f: &mut Frame,
+    area: Rect,
+    panel: &HarnessProxyPanel,
+    app: &App,
+    mv: ModalView<'_>,
+) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let local_hint = app.hosts.get(panel.idx).and_then(harness_local_port);
     let env_rel = harness_proxy::safe_env_rel(&app.cfg.local.proxy.remote_env);
@@ -5592,16 +6489,22 @@ fn draw_harness_proxy_panel(f: &mut Frame, area: Rect, panel: &HarnessProxyPanel
             )]));
         }
     }
-    lines.push(Line::default());
-    let footer = if panel.loading {
+    let footer_text = if panel.loading {
         "Esc close"
     } else if failed {
         "r recheck · Esc close"
     } else {
         "↑↓ row · Space set/update · x remove · r recheck · Enter review · Esc close"
     };
-    lines.push(Line::from(Span::styled(footer, style(Tone::Accent))));
-    draw_lines_modal(f, area, format!("harness proxy · {}", panel.alias), lines);
+    let footer = modal_line(vec![(footer_text, Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("harness proxy · {}", panel.alias),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
 fn first_claude_proxy(probe: &harness_proxy::HarnessProxyProbe) -> Option<&str> {
@@ -5610,7 +6513,12 @@ fn first_claude_proxy(probe: &harness_proxy::HarnessProxyProbe) -> Option<&str> 
         .find_map(|k| probe.claude_env.get(*k).map(String::as_str))
 }
 
-fn draw_harness_proxy_confirm(f: &mut Frame, area: Rect, c: &HarnessProxyConfirm) {
+fn draw_harness_proxy_confirm(
+    f: &mut Frame,
+    area: Rect,
+    c: &HarnessProxyConfirm,
+    mv: ModalView<'_>,
+) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(modal_line(vec![
         ("host     ", Tone::Dim),
@@ -5815,15 +6723,24 @@ fn draw_harness_proxy_confirm(f: &mut Frame, area: Rect, c: &HarnessProxyConfirm
             Tone::Dim,
         ),
     ]));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Enter apply · Esc back",
-        style(Tone::Accent),
-    )));
-    draw_lines_modal(f, area, format!("harness proxy · {}", c.alias), lines);
+    let footer = modal_line(vec![("Enter apply · Esc back", Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("harness proxy · {}", c.alias),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_agent_model_picker(f: &mut Frame, area: Rect, picker: &AgentModelPicker, app: &App) {
+fn draw_agent_model_picker(
+    f: &mut Frame,
+    area: Rect,
+    picker: &AgentModelPicker,
+    app: &App,
+    mv: ModalView<'_>,
+) {
     let options = app.model_options(&picker.agent_id);
     let default_model = app.probe_for_workspace().and_then(|p| p.default_model());
     let current = app
@@ -5863,15 +6780,27 @@ fn draw_agent_model_picker(f: &mut Frame, area: Rect, picker: &AgentModelPicker,
             Tone::Yellow,
         )]));
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
+    let footer = modal_line(vec![(
         "↑↓ choose  ·  Enter select  ·  Esc cancel",
-        style(Tone::Accent),
-    )));
-    draw_lines_modal(f, area, format!("model · {}", picker.agent_name), lines);
+        Tone::Accent,
+    )]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("model · {}", picker.agent_name),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_agent_key_menu(f: &mut Frame, area: Rect, menu: &AgentKeyMenu, app: &App) {
+fn draw_agent_key_menu(
+    f: &mut Frame,
+    area: Rect,
+    menu: &AgentKeyMenu,
+    app: &App,
+    mv: ModalView<'_>,
+) {
     let alias = app
         .workspace_host()
         .map(|(_, h)| h.label())
@@ -5965,11 +6894,6 @@ fn draw_agent_key_menu(f: &mut Frame, area: Rect, menu: &AgentKeyMenu, app: &App
                     ]));
                 }
             }
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "↑↓ choose  ·  Enter continue  ·  d/Delete remove existing  ·  Esc cancel",
-                style(Tone::Accent),
-            )));
         }
         KeyMenuStage::CustomName => {
             lines.push(Line::from(Span::styled(
@@ -6023,10 +6947,6 @@ fn draw_agent_key_menu(f: &mut Frame, area: Rect, menu: &AgentKeyMenu, app: &App
                 "Never stored, logged, shown or put in argv; sent to the remote over stdin for this Apply.",
                 style(Tone::Dim),
             )));
-            lines.push(Line::from(Span::styled(
-                "Enter use key  ·  Esc back",
-                style(Tone::Accent),
-            )));
         }
         KeyMenuStage::ConfirmRemove => {
             if let Some(key) = &menu.remove_target {
@@ -6066,19 +6986,33 @@ fn draw_agent_key_menu(f: &mut Frame, area: Rect, menu: &AgentKeyMenu, app: &App
                         "Local only; no remote host is touched. This cannot be undone.",
                         Tone::Dim,
                     )]));
-                    lines.push(Line::default());
-                    lines.push(Line::from(Span::styled(
-                        "Enter remove  ·  Esc cancel",
-                        style(Tone::Accent),
-                    )));
                 }
             }
         }
     }
-    draw_lines_modal(f, area, format!("gateway key · {alias}"), lines);
+    let footer_text = match menu.stage {
+        KeyMenuStage::List => {
+            "↑↓ choose  ·  Enter continue  ·  d/Delete remove existing  ·  Esc cancel"
+        }
+        KeyMenuStage::CustomName => "Enter create  ·  Esc back",
+        KeyMenuStage::PasteSecret => "Enter use key  ·  Esc back",
+        KeyMenuStage::ConfirmRemove if menu.removing => {
+            "keys are locked until the local Magpie CLI returns"
+        }
+        KeyMenuStage::ConfirmRemove => "Enter remove  ·  Esc cancel",
+    };
+    let footer = modal_line(vec![(footer_text, Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("gateway key · {alias}"),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_agent_tui_confirm(f: &mut Frame, area: Rect, c: &AgentTuiConfirm) {
+fn draw_agent_tui_confirm(f: &mut Frame, area: Rect, c: &AgentTuiConfirm, mv: ModalView<'_>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(modal_line(vec![(
         &format!("Run `magpie tui` on {} in this terminal?", c.alias),
@@ -6091,18 +7025,27 @@ fn draw_agent_tui_confirm(f: &mut Frame, area: Rect, c: &AgentTuiConfirm) {
     )));
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        "remote-state restores its terminal while the TUI runs and re-probes afterwards. The TUI is a client of the existing tunnel; it does not change agents.",
+        "The TUI runs inside this framed terminal view. Keys go to the TUI; Ctrl-C copies its screen and Ctrl-] returns to remote-state, which re-probes afterwards. The TUI is a client of the existing tunnel; it does not change agents.",
         style(Tone::Dim),
     )));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Enter open Magpie TUI  ·  Esc cancel",
-        style(Tone::Accent),
-    )));
-    draw_lines_modal(f, area, format!("magpie tui · {}", c.alias), lines);
+    let footer = modal_line(vec![("Enter open Magpie TUI  ·  Esc cancel", Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("magpie tui · {}", c.alias),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_agent_update_confirm(f: &mut Frame, area: Rect, c: &AgentUpdateConfirm, app: &App) {
+fn draw_agent_update_confirm(
+    f: &mut Frame,
+    area: Rect,
+    c: &AgentUpdateConfirm,
+    app: &App,
+    mv: ModalView<'_>,
+) {
     let version = app
         .hosts
         .get(c.idx)
@@ -6131,16 +7074,19 @@ fn draw_agent_update_confirm(f: &mut Frame, area: Rect, c: &AgentUpdateConfirm, 
             "Runs `magpie update` on the remote. Magpie downloads the newest release, verifies it and restarts the running Magpie; in-flight requests are allowed to finish (up to 10 minutes).",
             style(Tone::Plain),
         )),
-        Line::default(),
-        Line::from(Span::styled(
-            "Enter update  ·  Esc cancel",
-            style(Tone::Accent),
-        )),
     ];
-    draw_lines_modal(f, area, format!("update Magpie · {}", c.alias), lines);
+    let footer = modal_line(vec![("Enter update  ·  Esc cancel", Tone::Accent)]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("update Magpie · {}", c.alias),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn draw_agent_report(f: &mut Frame, area: Rect, report: &AgentReport) {
+fn draw_agent_report(f: &mut Frame, area: Rect, report: &AgentReport, mv: ModalView<'_>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let failures = report.failures();
     lines.push(Line::from(if failures == 0 {
@@ -6172,6 +7118,25 @@ fn draw_agent_report(f: &mut Frame, area: Rect, report: &AgentReport) {
             lines.push(modal_line(vec![("  · ", Tone::Dim), (item, Tone::Plain)]));
         }
     }
+    if !report.retry_installs.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "interactive installer available (framed remote terminal)",
+            style(Tone::Yellow),
+        )));
+        for r in &report.retry_installs {
+            lines.push(modal_line(vec![
+                ("  · ", Tone::Dim),
+                (
+                    &format!(
+                        "{}: press i to run the official installer interactively and answer its prompts; after it closes, Apply again to wire",
+                        r.label
+                    ),
+                    Tone::Plain,
+                ),
+            ]));
+        }
+    }
     if !report.notes.is_empty() {
         lines.push(Line::default());
         for note in &report.notes {
@@ -6181,15 +7146,25 @@ fn draw_agent_report(f: &mut Frame, area: Rect, report: &AgentReport) {
             ]));
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Enter / Esc close  ·  Ctrl-C leaves the TUI to finish manually in a shell",
-        style(Tone::Accent),
-    )));
-    draw_lines_modal(f, area, report.title.clone(), lines);
+    let footer_text = if report.retry_installs.is_empty() {
+        "Enter / Esc back  ·  Ctrl-C copy  ·  q quit"
+    } else {
+        "Enter/Esc back  ·  i run installer interactively  ·  Ctrl-C copy  ·  q quit"
+    };
+    let footer = modal_line(vec![(footer_text, Tone::Accent)]);
+    draw_lines_modal(f, area, report.title.clone(), lines, Some(footer), mv);
 }
 
-fn draw_agent_busy(f: &mut Frame, area: Rect, busy: &AgentBusy) {
+fn format_step_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn draw_agent_busy(f: &mut Frame, area: Rect, busy: &AgentBusy, mv: ModalView<'_>) {
     let frames = ['|', '/', '-', '\\'];
     let frame = frames[((busy.started.elapsed().as_millis() / 120) as usize) % frames.len()];
     let mut lines = vec![
@@ -6199,12 +7174,12 @@ fn draw_agent_busy(f: &mut Frame, area: Rect, busy: &AgentBusy) {
         ]),
         Line::default(),
         Line::from(Span::styled(
-            format!("{frame} {}", busy.progress),
+            format!(
+                "{frame} {}  ·  {}",
+                busy.progress,
+                format_step_elapsed(busy.step_started.elapsed())
+            ),
             style(Tone::Accent),
-        )),
-        Line::from(Span::styled(
-            "keys are locked · Ctrl-C stops the local SSH client and shows the report",
-            style(Tone::Dim),
         )),
         Line::from(Span::styled(
             "secrets stay in the worker only",
@@ -6217,87 +7192,103 @@ fn draw_agent_busy(f: &mut Frame, area: Rect, busy: &AgentBusy) {
             style(Tone::Dim),
         )));
     }
-    let modal_w = area
-        .width
-        .saturating_sub(4)
-        .clamp(24, 74)
-        .min(area.width.max(1));
-    let modal_h = (lines.len() as u16 + 2).min(area.height.max(1));
-    let rect = centered_rect(area, modal_w, modal_h);
-    f.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(style(Tone::Accent))
-        .title(Span::styled(
-            format!(" {} · {} ", busy.kind.verb(), busy.alias),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    f.render_widget(Paragraph::new(lines).block(block), rect);
+    let footer = modal_line(vec![(
+        "Ctrl-X cancel (stops the remote script)  ·  Ctrl-C copy  ·  q quit",
+        Tone::Accent,
+    )]);
+    draw_lines_modal(
+        f,
+        area,
+        format!("{} · {}", busy.kind.verb(), busy.alias),
+        lines,
+        Some(footer),
+        mv,
+    );
 }
 
-fn append_notice(l: &mut StyledLine, app: &App) {
-    if let Some((msg, tone, at, ttl)) = &app.notice {
-        if at.elapsed() < *ttl {
-            l.push(render::Seg::new(format!("  · {msg}"), *tone));
-        }
-    }
+fn active_notice<'a>(app: &'a App<'_>) -> Option<(&'a str, Tone)> {
+    app.notice
+        .as_ref()
+        .and_then(|(msg, tone, at, ttl)| (at.elapsed() < *ttl).then_some((msg.as_str(), *tone)))
 }
 
-/// Key hints for a host workspace, independent of which view opened it.
+/// Key hints for a host workspace, independent of which view opened it. Both
+/// the full and narrow strings come from the shared keymap table so the footer
+/// and `?` help cannot drift apart.
 fn workspace_footer_text(tab: WorkspaceTab) -> (String, String) {
-    match tab {
-        WorkspaceTab::Overview => (
-            "g gpu · d data · n net · a agent · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
-            "g/d/n/a sections · Tab · r · Esc".into(),
-        ),
-        WorkspaceTab::Gpu => (
-            "s sort · +/- need · [ ] total · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
-            "s sort · +/- · r · Tab · Esc".into(),
-        ),
-        WorkspaceTab::Data => (
-            "↑↓ scroll · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
-            "↑↓ · r · Tab · Esc".into(),
-        ),
-        WorkspaceTab::Net => (
-            "↑↓ channel · i/Enter ensure · s stop · u uninstall · Tab/←→ · Esc back · q quit".into(),
-            "↑↓ · i ensure · s stop · u uninstall · Esc".into(),
-        ),
-        WorkspaceTab::Agent => (
-            "↑↓ agent · Space check · m model · a Apply · k gateway key · p harness proxy · t Magpie TUI · u update Magpie · Tab/←→ · Esc back · q quit".into(),
-            "↑↓ · Space · m · a Apply · p proxy · t TUI · Esc back".into(),
-        ),
+    let hints = keys::workspace_hints(tab);
+    (
+        keys::format_hints(&hints, false),
+        keys::format_hints(&hints, true),
+    )
+}
+
+fn fitted_footer(full: &str, primary: &str, minimal: &str, width: usize) -> String {
+    if full.width() <= width {
+        full.to_string()
+    } else if primary.width() <= width {
+        primary.to_string()
+    } else {
+        minimal.to_string()
     }
 }
 
-fn footer(app: &App) -> StyledLine {
+fn footer_text(app: &App) -> String {
     let cfg = &app.cfg;
-    let mut l = StyledLine::new();
+    let width = app.width;
+    if app.help_open {
+        return "↑↓ / PgUp PgDn scroll · Esc close · Ctrl-C copy · q quit".into();
+    }
+    if app.net_busy.is_some() {
+        return "working… Esc locked · Ctrl-C copy · q quit".into();
+    }
+    if app.agent_busy.is_some() {
+        return "working… Ctrl-X cancel · Ctrl-C copy · PgUp PgDn scroll · q quit".into();
+    }
+    if app.agent_report.is_some() {
+        return if app
+            .agent_report
+            .as_ref()
+            .is_some_and(|r| !r.retry_installs.is_empty())
+        {
+            "↑↓ / PgUp PgDn scroll · i interactive install · Enter/Esc back · Ctrl-C copy · q quit"
+                .into()
+        } else {
+            "↑↓ / PgUp PgDn scroll · Enter/Esc back · Ctrl-C copy · q quit".into()
+        };
+    }
+    if app.net_confirm.is_some() {
+        return "Enter confirm · Esc cancel".into();
+    }
+    if app.agent_confirm.is_some() {
+        return "p toggle install proxy · Enter apply · Esc cancel".into();
+    }
+    if app.agent_model_picker.is_some() {
+        return "↑↓ model · Enter choose · Esc cancel".into();
+    }
+    if app.agent_key_menu.is_some() {
+        return "↑↓ select · Enter confirm · d delete · Esc back".into();
+    }
+    if app.agent_tui_confirm.is_some() || app.agent_update_confirm.is_some() {
+        return "Enter confirm · Esc cancel".into();
+    }
     if app.harness_proxy_confirm.is_some() {
-        l.push(render::Seg::new(
-            "Enter apply harness proxy changes · Esc back",
-            Tone::Dim,
-        ));
-        return l;
+        return "Enter apply harness proxy changes · Esc back".into();
     }
     if app.harness_proxy_panel.is_some() {
-        l.push(render::Seg::new(
-            "↑↓ row · Space set/update · x remove · r recheck · Enter review · Esc close",
-            Tone::Dim,
-        ));
-        return l;
+        return "↑↓ row · Space set/update · x remove · r recheck · Enter review · Esc close"
+            .into();
     }
     if let Some(ws) = app.workspace.as_ref() {
         let (full, narrow) = workspace_footer_text(ws.tab);
-        let text = if full.as_str().width() > app.width {
-            narrow
-        } else {
-            full
+        let minimal = match ws.tab {
+            WorkspaceTab::Overview => "g/d/n/a · Tab · Esc · ?",
+            WorkspaceTab::Gpu => "s sort · +/- need · Tab · Esc · ?",
+            WorkspaceTab::Data => "Tab · Esc · ? help",
+            WorkspaceTab::Net => "↑↓ · i/Enter ensure · s stop · u remove · Tab · Esc · ?",
+            WorkspaceTab::Agent => "↑↓ · Space · m · a Apply · p proxy · t TUI · Tab · Esc · ?",
         };
-        l.push(render::Seg::new(text, Tone::Dim));
-        append_notice(&mut l, app);
-        return l;
+        return fitted_footer(&full, &narrow, minimal, width);
     }
     let order = if app.sort_free { "free" } else { "name" };
     let need = if app.need_mib <= 0 {
@@ -6305,112 +7296,173 @@ fn footer(app: &App) -> StyledLine {
     } else {
         model::size_mib(app.need_mib)
     };
-    let card_need = format!("need {need} +/- (3x stable)");
+    let card_need = format!("need {need}");
     let total_need = if app.total_mib > 0 {
-        format!("total {} [/]", model::size_mib(app.total_mib))
+        format!("total {}", model::size_mib(app.total_mib))
     } else {
-        "total off [/]".to_string()
+        "total off".to_string()
     };
-    match cfg.view {
-        View::All => {
-            l.push(render::Seg::new(
-                format!(
-                    "↑↓ host · Enter workspace · s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · q quit"
-                ),
-                Tone::Dim,
-            ));
-        }
-        View::Gpu => {
-            l.push(render::Seg::new(
-                format!(
-                    "↑↓ host · Enter workspace · s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · q quit"
-                ),
-                Tone::Dim,
-            ));
-        }
-        View::Data => {
-            l.push(render::Seg::new(
-                "shared = network filesystem · / filter · r refresh · ^C copy · ↑↓ scroll · q quit",
-                Tone::Dim,
-            ));
-        }
-        View::Net => {
-            l.push(render::Seg::new(
-                "↑↓ select · i/Enter ensure · s stop · u uninstall · r reread + recheck · / filter · ^C copy · q quit",
-                Tone::Dim,
-            ));
-        }
-        View::Agent => {
-            l.push(render::Seg::new(
-                "↑↓ select host · Enter workspace · a agent · n net · / filter · r refresh · ^C copy · q quit",
-                Tone::Dim,
-            ));
-        }
-        View::Free => {
-            let lead = if let Some(need) = cfg.need {
-                if need.cards > 1 {
-                    format!(
-                        "need {} · FIT idle/warm · MEM busy · ",
-                        model::need_label(&need)
-                    )
-                } else {
-                    format!("need {} · idle first · ", model::need_label(&need))
-                }
+    if cfg.view == View::Gpu && cfg.free_rank {
+        let lead = if let Some(need) = cfg.need {
+            if need.cards > 1 {
+                format!("{} · FIT idle/warm · MEM busy", model::need_label(&need))
             } else {
-                let min = if cfg.min_free_mib > 0 {
-                    format!("min {} · ", model::size_mib(cfg.min_free_mib))
-                } else {
-                    String::new()
-                };
-                format!("idle first · then free VRAM · {min}")
-            };
-            let util = cfg
-                .max_util
-                .map(|m| format!("util≤{m}% · "))
-                .unwrap_or_default();
-            let total = if app.total_mib > 0 {
-                format!("total {} [/] · ", model::size_mib(app.total_mib))
-            } else {
-                "total off [/] · ".to_string()
-            };
-            l.push(render::Seg::new(
-                format!(
-                    "{lead}{util}{total}{card_need} · / filter · r refresh · ^C copy · ↑↓ · q quit"
-                ),
-                Tone::Dim,
-            ));
-        }
-    }
-    // Narrow terminals: drop the less important hints rather than clipping
-    // "q quit" and the copy key off the right edge.
-    let full_w: usize = l.segs.iter().map(render::Seg::width).sum();
-    if full_w > app.width {
-        l = StyledLine::new();
-        let text = match cfg.view {
-            View::All | View::Gpu => {
-                let long = format!("↑↓ host · Enter workspace · need {need} · / · r · ^C · q quit");
-                if long.chars().count() <= app.width {
-                    long
-                } else {
-                    "↑↓ host · Enter · / · r · q quit".to_string()
-                }
+                format!("{} · idle first", model::need_label(&need))
             }
-            View::Data => "/ filter · r refresh · ^C copy · q quit".to_string(),
-            View::Net => "↑↓ · i ensure · s stop · u uninstall · r · q quit".to_string(),
-            View::Agent => "↑↓ · Enter workspace · a/n section · r · q quit".to_string(),
-            View::Free => {
-                let long =
-                    format!("need {need} +/- · {total_need} · / filter · r refresh · ^C · q quit");
-                if long.chars().count() <= app.width {
-                    long
-                } else {
-                    format!("need {need} · / · r · ^C · q quit")
-                }
-            }
+        } else if cfg.min_free_mib > 0 {
+            format!("idle first · min {}", model::size_mib(cfg.min_free_mib))
+        } else {
+            "idle first · then free VRAM".to_string()
         };
-        l.push(render::Seg::new(text, Tone::Dim));
+        let util = cfg
+            .max_util
+            .map(|m| format!("util≤{m}% · "))
+            .unwrap_or_default();
+        let hints = vec![
+            keys::Hint::primary("↑↓/PgUp/PgDn", "scroll"),
+            keys::Hint::primary("+/-", &card_need),
+            keys::Hint::primary("/", "filter"),
+            keys::Hint::new("]", "total [/]"),
+            keys::Hint::primary("r", "refresh"),
+            keys::Hint::new("^C", "copy"),
+            keys::Hint::primary("?", "help"),
+            keys::Hint::primary("q", "quit"),
+        ];
+        let full = format!(
+            "{lead} · {util}{} · {}",
+            keys::format_hints(&hints, false),
+            ""
+        );
+        let primary = format!("{lead} · {}", keys::format_hints(&hints, true));
+        return fitted_footer(
+            &full.replace(" ·  ·", " ·"),
+            &primary,
+            "+/- · / · r · ? · q",
+            width,
+        );
     }
-    append_notice(&mut l, app);
+    let hints: Vec<keys::Hint> = match cfg.view {
+        View::All | View::Gpu => vec![
+            keys::Hint::primary("↑↓", "host"),
+            keys::Hint::primary("Enter", "workspace"),
+            keys::Hint::new(&format!("s sort: {order}"), ""),
+            keys::Hint::primary("+/-", &card_need),
+            keys::Hint::new("]", &total_need),
+            keys::Hint::primary("/", "filter"),
+            keys::Hint::primary("r", "refresh"),
+            keys::Hint::new("^C", "copy"),
+            keys::Hint::primary("?", "help"),
+            keys::Hint::primary("q", "quit"),
+        ],
+        View::Data => vec![
+            keys::Hint::new("shared", "= network filesystem"),
+            keys::Hint::primary("/", "filter"),
+            keys::Hint::primary("r", "refresh"),
+            keys::Hint::new("^C", "copy"),
+            keys::Hint::new("↑↓", "scroll"),
+            keys::Hint::primary("?", "help"),
+            keys::Hint::primary("q", "quit"),
+        ],
+        View::Net => vec![
+            keys::Hint::primary("↑↓", "select"),
+            keys::Hint::primary("i/Enter", "ensure"),
+            keys::Hint::new("s", "stop"),
+            keys::Hint::new("u", "uninstall"),
+            keys::Hint::primary("r", "reread + recheck"),
+            keys::Hint::primary("/", "filter"),
+            keys::Hint::new("^C", "copy"),
+            keys::Hint::primary("?", "help"),
+            keys::Hint::primary("q", "quit"),
+        ],
+        View::Agent => vec![
+            keys::Hint::primary("↑↓", "host"),
+            keys::Hint::primary("Enter", "workspace"),
+            keys::Hint::new("a", "agent"),
+            keys::Hint::new("n", "net"),
+            keys::Hint::primary("/", "filter"),
+            keys::Hint::primary("r", "refresh"),
+            keys::Hint::new("^C", "copy"),
+            keys::Hint::primary("?", "help"),
+            keys::Hint::primary("q", "quit"),
+        ],
+    };
+    let full = keys::format_hints(&hints, false);
+    let primary = keys::format_hints(&hints, true);
+    let minimal = match cfg.view {
+        View::All | View::Gpu => "↑↓ · Enter · / · r · ? · q",
+        View::Data => "/ · r · ? · q",
+        View::Net => "↑↓ · i · s · u · r · ? · q",
+        View::Agent => "↑↓ · Enter · / · r · ? · q",
+    };
+    fitted_footer(&full, &primary, minimal, width)
+}
+
+fn hint_key_token(token: &str) -> bool {
+    matches!(
+        token,
+        "↑↓" | "↑↓/PgUp/PgDn"
+            | "Enter"
+            | "Esc"
+            | "Tab/←→"
+            | "Space"
+            | "PgUp"
+            | "PgDn"
+            | "Ctrl-C"
+            | "Ctrl-X"
+            | "i/Enter"
+            | "Enter/Esc"
+            | "Enter/y"
+            | "Esc/n"
+            | "1-5"
+            | "Home/End"
+            | "q"
+            | "r"
+            | "s"
+            | "u"
+            | "i"
+            | "d"
+            | "a"
+            | "p"
+            | "m"
+            | "b"
+            | "c"
+            | "t"
+            | "e"
+            | "k"
+            | "x"
+            | "/"
+            | "?"
+            | "+"
+            | "-"
+            | "+/-"
+            | "[ ]"
+            | "[/]"
+    )
+}
+
+/// Footer hints are stored as plain text so the same string can be copied and
+/// tested. Render that text with a two-level hierarchy: key tokens in accent,
+/// their meaning dim, separators faint. This keeps dozens of shortcuts legible
+/// without turning the footer into a wall of equally-weighted grey.
+fn footer(app: &App) -> StyledLine {
+    let text = footer_text(app);
+    let mut l = StyledLine::new();
+    l.push(render::Seg::new("❯ ", Tone::Accent));
+    for (i, part) in text.split(" · ").enumerate() {
+        if i > 0 {
+            l.push(render::Seg::new(" · ", Tone::Faint));
+        }
+        let mut words = part.splitn(2, ' ');
+        let first = words.next().unwrap_or("");
+        match words.next() {
+            Some(rest) if hint_key_token(first) => {
+                l.push(render::Seg::new(first, Tone::Accent));
+                l.push(render::Seg::new(format!(" {rest}"), Tone::Dim));
+            }
+            _ => l.push(render::Seg::new(part, Tone::Dim)),
+        }
+    }
+    render::clip_to_width(&mut l, app.width);
     l
 }
 
@@ -6430,6 +7482,9 @@ fn style(t: Tone) -> Style {
         Tone::Faint => Style::default().add_modifier(Modifier::DIM),
         Tone::Bold => Style::default().add_modifier(Modifier::BOLD),
         Tone::Accent => Style::default().fg(Color::Cyan),
+        Tone::Focus => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
         Tone::Green => Style::default().fg(Color::Green),
         Tone::Yellow => Style::default().fg(Color::Yellow),
         Tone::Red => Style::default().fg(Color::Red),
@@ -6583,7 +7638,6 @@ mod tests {
 
     #[test]
     fn offline_hosts_are_selectable_and_their_workspace_explains_the_error() {
-        use ratatui::backend::TestBackend;
         let roles = Roles::load(Path::new("/nonexistent-roles"));
         let mut offline = Host::new("zzz-offline".into());
         offline.tried = true;
@@ -6591,12 +7645,8 @@ mod tests {
         offline.error = Some("timed out".into());
         let mut app = net_app(&roles, vec![card_host("alpha", 0), offline]);
         app.cfg.view = View::Gpu;
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 36)).unwrap();
         press(&mut app, key(KeyCode::Down));
         assert_eq!(app.host_selected, 1);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let list = buffer_text(terminal.backend().buffer());
-        assert!(list.contains("▸ offline zzz-offline"), "{list}");
         press(&mut app, key(KeyCode::Enter));
         let ws = app.workspace.as_ref().expect("offline host workspace");
         assert_eq!((ws.idx, ws.tab), (1, WorkspaceTab::Overview));
@@ -6690,10 +7740,16 @@ mod tests {
             need_mib: NEED_STEP_MIB,
             total_mib: 0,
             filter_input: None,
+            help_open: false,
+            modal_scroll: 0,
+            modal_fp: None,
+            modal_scroll_max: Cell::new(0),
+            modal_copy: RefCell::new(None),
             samples: HashMap::new(),
             stable: HashSet::new(),
             highlight_bg: None,
             footer_bg: None,
+            terminal_palette: None,
             notice: None,
             net_selected: 0,
             net_confirm: None,
@@ -6725,10 +7781,12 @@ mod tests {
             harness_req_seq: 0,
             pending_agent: None,
             tui_request: None,
+            install_request: None,
             agent_seq: Arc::new(AtomicU64::new(0)),
             agent_min_seq: Vec::new(),
             host_selected: 0,
             host_scroll: false,
+            apply_retry_selection: None,
         };
 
         app.update_stability(0);
@@ -6780,10 +7838,16 @@ mod tests {
             need_mib: NEED_STEP_MIB,
             total_mib: 0,
             filter_input: None,
+            help_open: false,
+            modal_scroll: 0,
+            modal_fp: None,
+            modal_scroll_max: Cell::new(0),
+            modal_copy: RefCell::new(None),
             samples: HashMap::new(),
             stable: HashSet::new(),
             highlight_bg: None,
             footer_bg: None,
+            terminal_palette: None,
             notice: None,
             net_selected: 0,
             net_confirm: None,
@@ -6815,10 +7879,12 @@ mod tests {
             harness_req_seq: 0,
             pending_agent: None,
             tui_request: None,
+            install_request: None,
             agent_seq: Arc::new(AtomicU64::new(0)),
             agent_min_seq: Vec::new(),
             host_selected: 0,
             host_scroll: false,
+            apply_retry_selection: None,
         };
 
         let (text, count) = app.panel_text();
@@ -6972,10 +8038,16 @@ mod tests {
             need_mib: NEED_STEP_MIB,
             total_mib: 0,
             filter_input: None,
+            help_open: false,
+            modal_scroll: 0,
+            modal_fp: None,
+            modal_scroll_max: Cell::new(0),
+            modal_copy: RefCell::new(None),
             samples: HashMap::new(),
             stable: HashSet::new(),
             highlight_bg: None,
             footer_bg: None,
+            terminal_palette: None,
             notice: None,
             net_selected: 0,
             net_confirm: None,
@@ -7007,10 +8079,12 @@ mod tests {
             harness_req_seq: 0,
             pending_agent: None,
             tui_request: None,
+            install_request: None,
             agent_seq: Arc::new(AtomicU64::new(0)),
             agent_min_seq: Vec::new(),
             host_selected: 0,
             host_scroll: false,
+            apply_retry_selection: None,
         }
     }
 
@@ -7041,8 +8115,8 @@ mod tests {
         // beta's configured port 27890 is avoided even though it is stopped.
         assert_eq!(confirm.plan.port, Some(27891));
         assert!(confirm.plan.title.contains("Install"));
-        // Modal ignores q and unrelated keys; Esc cancels without quitting.
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        // q quits fully from every page; Esc cancels the modal and goes back.
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         assert!(app.net_confirm.is_some());
         assert!(app.pending_op.is_none());
         assert!(!press(&mut app, key(KeyCode::Esc)));
@@ -7088,7 +8162,8 @@ mod tests {
         app.net_confirm = None;
         app.pending_op = None;
 
-        // While an operation runs, keys are locked (including quit).
+        // While an operation runs, action keys and Esc stay locked, while
+        // global q quits fully and Ctrl-C copies the busy modal.
         app.net_busy = Some(NetBusy {
             idx: 1,
             channel: NetChannel::Proxy,
@@ -7096,7 +8171,7 @@ mod tests {
             action: NetAction::Stop,
             started: Instant::now(),
         });
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         assert!(!press(&mut app, key(KeyCode::Esc)));
         press(&mut app, key(KeyCode::Char('i')));
         press(&mut app, key(KeyCode::Char('s')));
@@ -7214,7 +8289,8 @@ mod tests {
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("▌ alpha"), "{text}");
         assert!(text.contains("▸ proxy"), "{text}");
-        assert!(text.contains("CHANNEL"), "{text}");
+        assert!(text.contains("local stopped"), "{text}");
+        assert!(text.contains("→ ? remote unchecked"), "{text}");
         assert!(text.contains("i/Enter ensure"), "{text}");
 
         press(&mut app, key(KeyCode::Char('i')));
@@ -7241,9 +8317,11 @@ mod tests {
         assert!(text.contains("proxy operation"), "{text}");
         assert!(text.contains("install/repair"), "{text}");
         assert!(
-            text.contains("keys are locked until this finishes"),
+            text.contains("Esc stays locked until this finishes"),
             "{text}"
         );
+        assert!(text.contains("Ctrl-C copy"), "{text}");
+        assert!(text.contains("q quit"), "{text}");
     }
 
     fn magpie_ready_probe(port: u16) -> MagpieProbe {
@@ -7399,10 +8477,16 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 36)).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let board = buffer_text(terminal.backend().buffer());
-        let alpha_head = board.matches("▌ alpha").count() + board.matches("▸ alpha").count();
-        let beta_head = board.matches("▌ beta").count() + board.matches("▸ beta").count();
-        assert_eq!(alpha_head, 1, "{board}");
-        assert_eq!(beta_head, 1, "{board}");
+        // Matrix rows: the selected host carries the marker, the other row
+        // is a plain aligned row; each host appears once.
+        assert_eq!(board.matches("▸ alpha").count(), 1, "{board}");
+        assert_eq!(
+            board.matches("▌ alpha").count() + board.matches("▸ alpha").count(),
+            1,
+            "{board}"
+        );
+        assert_eq!(board.matches("beta").count(), 1, "{board}");
+        assert!(board.contains("HOST"), "{board}");
         assert!(board.contains("Enter opens host workspace"), "{board}");
         assert!(board.contains("key ✓ set"), "{board}");
 
@@ -7543,6 +8627,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             },
         };
         let failed = AgentReport {
+            retry_installs: Vec::new(),
             title: "Apply · alpha".into(),
             steps: vec![Step {
                 ok: false,
@@ -7592,6 +8677,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
 
         // Success clears the retained secret even if a retry value was passed.
         let ok_report = AgentReport {
+            retry_installs: Vec::new(),
             title: "Apply · alpha".into(),
             steps: vec![Step {
                 ok: true,
@@ -7617,6 +8703,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             0,
             AgentJobKind::Update,
             AgentReport {
+                retry_installs: Vec::new(),
                 title: "Update Magpie · alpha".into(),
                 steps: Vec::new(),
                 manual: Vec::new(),
@@ -7732,10 +8819,12 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
     }
 
     #[test]
-    fn ctrl_c_on_agent_report_leaves_tui_immediately() {
+    fn ctrl_c_copies_agent_report_and_q_quits_esc_backs() {
+        use ratatui::backend::TestBackend;
         let roles = Roles::load(Path::new("/nonexistent-roles"));
         let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
-        app.agent_report = Some(AgentReport {
+        let make_report = || AgentReport {
+            retry_installs: Vec::new(),
             title: "Apply · alpha".into(),
             steps: vec![Step {
                 ok: false,
@@ -7743,9 +8832,25 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             }],
             manual: vec!["magpie provider refresh mac".into()],
             notes: Vec::new(),
-        });
+        };
+        app.agent_report = Some(make_report());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let (copy, _) = app.current_page_text();
+        assert!(copy.contains("Apply · alpha"), "{copy}");
+        assert!(copy.contains("Provider mac: refresh failed"), "{copy}");
+        assert!(copy.contains("magpie provider refresh mac"), "{copy}");
+        assert!(!copy.contains("Enter / Esc back"), "{copy}");
+
+        // Ctrl-C copies the report, Esc goes back, q quits fully.
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(press(&mut app, ctrl_c));
+        assert!(!press(&mut app, ctrl_c));
+        assert!(app.agent_report.is_some());
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.agent_report.is_none());
+        app.agent_report = Some(make_report());
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.agent_report.is_some());
     }
 
     fn workspace_resource_host(alias: &str) -> Host {
@@ -7840,7 +8945,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             "RAM 32/64G 50%",
             "max free 76G",
             "1/2 idle",
-            "paths  demo",
+            "demo  DATA",
             "/data",
             "net      proxy",
             "magpie",
@@ -7885,9 +8990,12 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let net = buffer_text(terminal.backend().buffer());
         assert!(net.contains("[net]"), "{net}");
-        assert!(net.contains("CHANNEL"), "{net}");
         assert!(net.contains("proxy"), "{net}");
         assert!(net.contains("magpie"), "{net}");
+        assert!(
+            net.contains("local running") || net.contains("local stopped"),
+            "{net}"
+        );
         assert_eq!(net.matches("▌ alpha").count(), 1, "{net}");
 
         press(&mut app, key(KeyCode::Char('1')));
@@ -7947,7 +9055,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         let roles = Roles::load(Path::new("/nonexistent-roles"));
         let mut app = agent_app(&roles, vec![workspace_resource_host("alpha")]);
         press(&mut app, key(KeyCode::Enter));
-        for w in [60usize, 80, 100, 120] {
+        for w in [60usize, 80, 100, 120, 160] {
             app.width = w;
             for tab in WorkspaceTab::ALL {
                 app.workspace.as_mut().unwrap().tab = tab;
@@ -7968,6 +9076,200 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
                 }
             }
         }
+    }
+
+    #[test]
+    fn responsive_contract_holds_for_top_views_and_footers() {
+        use unicode_width::UnicodeWidthStr;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![workspace_resource_host("alpha")]);
+        for w in [60usize, 80, 100, 120, 160] {
+            app.width = w;
+            for view in [View::All, View::Gpu, View::Data, View::Net, View::Agent] {
+                app.cfg.view = view;
+                app.cfg.free_rank = false;
+                app.workspace = None;
+                let lines = if view == View::Net {
+                    render::build_net_view(&app.hosts, &app.cfg, w, Some(0)).lines
+                } else {
+                    render::build(
+                        view,
+                        &app.hosts,
+                        &app.cfg,
+                        &roles,
+                        w,
+                        app.sort_free,
+                        &app.stable,
+                        app.total_mib,
+                    )
+                };
+                assert!(!lines.is_empty(), "w={w} view={view:?}");
+                for line in &lines {
+                    let used: usize = line.segs.iter().map(render::Seg::width).sum();
+                    assert!(
+                        used <= w,
+                        "w={w} view={view:?} width={used}: {:?}",
+                        line.segs
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<String>()
+                    );
+                }
+                let footer = footer_text(&app);
+                assert!(
+                    UnicodeWidthStr::width(footer.as_str()) <= w,
+                    "w={w} view={view:?} footer clipped: {footer:?}"
+                );
+                assert!(footer.contains('?'), "w={w} view={view:?}: {footer:?}");
+            }
+            // GPU rank mode footer (compatibility `free` alias).
+            app.cfg.view = View::Gpu;
+            app.cfg.free_rank = true;
+            let footer = footer_text(&app);
+            assert!(
+                UnicodeWidthStr::width(footer.as_str()) <= w,
+                "w={w} rank footer clipped: {footer:?}"
+            );
+            app.cfg.free_rank = false;
+            // Workspace footers for every tab.
+            app.open_workspace(0);
+            for tab in WorkspaceTab::ALL {
+                app.workspace.as_mut().unwrap().tab = tab;
+                let footer = footer_text(&app);
+                assert!(
+                    UnicodeWidthStr::width(footer.as_str()) <= w,
+                    "w={w} tab={tab:?} footer clipped: {footer:?}"
+                );
+            }
+            app.close_workspace();
+        }
+        // Host field stays valid; no panic on draw at the narrowest width.
+        app.cfg.view = View::Agent;
+        app.width = 60;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("alpha"), "{text}");
+        assert!(text.contains("magpie"), "{text}");
+    }
+
+    #[test]
+    fn long_modal_scrolls_with_its_footer_pinned_on_a_short_terminal() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.agent_report = Some(AgentReport {
+            retry_installs: Vec::new(),
+            title: "Apply · alpha".into(),
+            steps: (0..40)
+                .map(|i| Step {
+                    ok: i != 5,
+                    text: format!("step {i:02} finished with a long diagnostic line"),
+                })
+                .collect(),
+            manual: vec![
+                "manual line A that should only be visible after scrolling".into(),
+                "manual line B that should only be visible after scrolling".into(),
+            ],
+            notes: vec!["final note at the very bottom".into()],
+        });
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let first = buffer_text(terminal.backend().buffer());
+        assert!(first.contains("Apply · alpha"), "{first}");
+        assert!(
+            first.contains("more ↓ (PgDn)"),
+            "overflow indicator missing: {first}"
+        );
+        assert!(first.contains("step 00"), "{first}");
+        assert!(!first.contains("step 39"), "body should overflow: {first}");
+        assert!(
+            first.contains("Enter / Esc back"),
+            "pinned footer missing: {first}"
+        );
+        assert!(
+            first.contains("Ctrl-C copy"),
+            "pinned footer truncated: {first}"
+        );
+        assert!(app.modal_scroll_max.get() > 0);
+
+        // PgDn scrolls the body while the footer stays pinned.
+        for _ in 0..20 {
+            press(&mut app, key(KeyCode::PageDown));
+        }
+        assert!(app.modal_scroll > 0);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let last = buffer_text(terminal.backend().buffer());
+        assert!(last.contains("step 39"), "{last}");
+        assert!(last.contains("final note at the very bottom"), "{last}");
+        assert!(
+            last.contains("Enter / Esc back"),
+            "footer must stay pinned: {last}"
+        );
+        assert!(
+            last.contains("more ↑") || !last.contains("more ↓ (PgDn)"),
+            "scroll indicator should reflect bottom: {last}"
+        );
+
+        // Changing the modal stage/report resets the shared scroll offset.
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.agent_report.is_none());
+        app.agent_report = Some(AgentReport {
+            retry_installs: Vec::new(),
+            title: "Update · alpha".into(),
+            steps: vec![Step {
+                ok: true,
+                text: "short report".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+        });
+        press(&mut app, key(KeyCode::Char('x')));
+        assert_eq!(app.modal_scroll, 0);
+    }
+
+    #[test]
+    fn help_overlay_opens_scrolls_and_closes() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        press(&mut app, key(KeyCode::Char('?')));
+        assert!(app.help_open);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("help"), "{text}");
+        assert!(text.contains("fleet keys"), "{text}");
+        assert!(text.contains("glyphs and state words"), "{text}");
+        assert!(text.contains("Esc close"), "{text}");
+        assert!(text.contains("Ctrl-C copy"), "{text}");
+        assert!(text.contains("q quit"), "{text}");
+        assert!(
+            text.contains("more ↓ (PgDn)"),
+            "help should overflow 24 rows: {text}"
+        );
+        assert!(app.modal_scroll_max.get() > 0);
+
+        press(&mut app, key(KeyCode::PageDown));
+        assert!(app.modal_scroll > 0);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let scrolled = buffer_text(terminal.backend().buffer());
+        assert!(scrolled.contains("Esc close"), "{scrolled}");
+
+        press(&mut app, key(KeyCode::Esc));
+        assert!(!app.help_open);
+        // ? opens contextual workspace help.
+        app.open_workspace(0);
+        app.workspace.as_mut().unwrap().tab = WorkspaceTab::Agent;
+        press(&mut app, key(KeyCode::Char('?')));
+        assert!(app.help_open);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let ws = buffer_text(terminal.backend().buffer());
+        assert!(ws.contains("host workspace keys"), "{ws}");
+        assert!(ws.contains("harness proxy"), "{ws}");
+        press(&mut app, key(KeyCode::Char('?')));
+        assert!(!app.help_open);
     }
 
     #[test]
@@ -7993,7 +9295,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         assert_eq!(confirm.channel, NetChannel::Magpie);
         assert_eq!(confirm.action, NetAction::Ensure);
         assert_eq!(confirm.alias, "beta");
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         press(&mut app, key(KeyCode::Esc));
         assert!(app.net_confirm.is_none());
 
@@ -8221,6 +9523,27 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
     }
 
     #[test]
+    fn agent_model_picker_keeps_long_selection_visible() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut probe = full_agent_probe();
+        probe.provider_models = (0..24).map(|i| format!("mac/model/{i}")).collect();
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", probe)]);
+        app.open_workspace(0);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20)).unwrap();
+        press(&mut app, key(KeyCode::Char('m')));
+        press(&mut app, key(KeyCode::End));
+        assert_eq!(app.agent_model_picker.as_ref().unwrap().selected, 24);
+        assert!(
+            app.modal_scroll > 0,
+            "selected option must scroll into view"
+        );
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("mac/model/23"), "{shown}");
+    }
+
+    #[test]
     fn agent_model_picker_update_and_tui_confirm_flows() {
         use ratatui::backend::TestBackend;
         let roles = Roles::load(Path::new("/nonexistent-roles"));
@@ -8379,13 +9702,15 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             alias: "alpha".into(),
             kind: AgentJobKind::Apply,
             started: Instant::now(),
+            step_started: Instant::now(),
             progress: "working".into(),
             history: vec!["started".into()],
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(app.modal_locked());
-        // Every key is ignored while busy, including quit and space.
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        // q quits fully from every page; other action keys and Esc stay
+        // locked while the job runs.
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         assert!(!press(&mut app, key(KeyCode::Esc)));
         assert!(!press(&mut app, key(KeyCode::Char(' '))));
         assert!(!press(&mut app, key(KeyCode::Char('a'))));
@@ -8445,6 +9770,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         // Finishing the job cleans transient state, invalidates older probes
         // and opens the report modal.
         let report = AgentReport {
+            retry_installs: Vec::new(),
             title: "Apply · alpha".into(),
             steps: vec![
                 Step {
@@ -8492,14 +9818,18 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
                 .as_deref(),
             Some("fresh-role")
         );
-        // Report modal consumes q/Enter/Esc without quitting or acting.
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        // q quits fully from the report modal without closing it; Esc/Enter
+        // go back and close the modal.
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.agent_report.is_some());
+        assert!(!press(&mut app, key(KeyCode::Esc)));
         assert!(app.agent_report.is_none());
         finish_agent_done(
             &mut app,
             0,
             AgentJobKind::Update,
             AgentReport {
+                retry_installs: Vec::new(),
                 title: "Update Magpie · alpha".into(),
                 steps: Vec::new(),
                 manual: Vec::new(),
@@ -8521,6 +9851,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             alias: "alpha".into(),
             kind: AgentJobKind::Update,
             started: Instant::now(),
+            step_started: Instant::now(),
             progress: "working".into(),
             history: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -8530,6 +9861,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             0,
             AgentJobKind::Apply,
             AgentReport {
+                retry_installs: Vec::new(),
                 title: "old".into(),
                 steps: Vec::new(),
                 manual: Vec::new(),
@@ -8582,6 +9914,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             alias: "alpha".into(),
             kind: AgentJobKind::Apply,
             started: Instant::now(),
+            step_started: Instant::now(),
             progress: "Applying agent configuration".into(),
             history: vec![
                 "Ensuring Magpie tunnel".into(),
@@ -8593,7 +9926,8 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
         let shown = buffer_text(terminal.backend().buffer());
         assert!(shown.contains("apply  alpha"), "{shown}");
         assert!(shown.contains("Applying agent configuration"), "{shown}");
-        assert!(shown.contains("keys are locked"), "{shown}");
+        assert!(shown.contains("Ctrl-X cancel"), "{shown}");
+        assert!(shown.contains("Ctrl-C copy"), "{shown}");
         assert!(shown.contains("secrets stay in the worker only"), "{shown}");
     }
 
@@ -8702,7 +10036,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
     }
 
     #[test]
-    fn ctrl_c_while_agent_busy_requests_cancel_without_quitting() {
+    fn ctrl_c_copies_busy_page_ctrl_x_cancels_and_q_quits() {
         use ratatui::backend::TestBackend;
         let roles = Roles::load(Path::new("/nonexistent-roles"));
         let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -8716,27 +10050,133 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             alias: "alpha".into(),
             kind: AgentJobKind::Apply,
             started: Instant::now(),
+            step_started: Instant::now() - Duration::from_secs(65),
             progress: "Applying agent configuration".into(),
             history: vec!["Ensuring Magpie tunnel".into()],
             cancel: cancel.clone(),
         });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        // Ctrl-C copies the busy modal and no longer cancels the job.
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(!press(&mut app, ctrl_c), "Ctrl-C must not quit mid-job");
+        assert!(!cancel.load(Ordering::Relaxed));
+        let (copy, _) = app.current_page_text();
+        assert!(copy.contains("Applying agent configuration"), "{copy}");
+        assert!(copy.contains("01:05"), "{copy}");
+        assert!(copy.contains("secrets stay in the worker only"), "{copy}");
+        assert!(!copy.contains("Ctrl-X cancel"), "{copy}");
+
+        // Ctrl-X stops the remote command and shows the report.
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(!press(&mut app, ctrl_x));
         assert!(cancel.load(Ordering::Relaxed));
         let busy = app.agent_busy.as_ref().unwrap();
         assert!(busy.progress.contains("cancelling"), "{}", busy.progress);
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
-        assert!(!press(&mut app, ctrl_c));
+        assert!(busy.step_started.elapsed() < Duration::from_secs(5));
+
+        // q quits fully from the busy page without altering the operation.
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         assert!(app.agent_busy.is_some());
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let shown = buffer_text(terminal.backend().buffer());
         assert!(shown.contains("cancelling"), "{shown}");
         assert!(
-            shown.contains("Ctrl-C stops the local SSH client"),
+            shown.contains("Ctrl-X cancel (stops the remote script)"),
             "{shown}"
         );
+        assert!(shown.contains("Ctrl-C copy"), "{shown}");
         assert!(shown.contains("secrets stay in the worker only"), "{shown}");
+        assert!(shown.contains("00:00"), "{shown}");
     }
+
+    #[test]
+    fn step_elapsed_formats_minutes_and_hours() {
+        assert_eq!(format_step_elapsed(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_step_elapsed(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_step_elapsed(Duration::from_secs(3599)), "59:59");
+        assert_eq!(format_step_elapsed(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(format_step_elapsed(Duration::from_secs(7325)), "2:02:05");
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_smallest_visible_page() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("beta", 0)]);
+        app.cfg.view = View::All;
+        app.opts.ssh = "/bin/false".into();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 80)).unwrap();
+        let draw_frame = |app: &mut App, terminal: &mut ratatui::Terminal<TestBackend>| {
+            terminal.draw(|f| draw(f, app)).unwrap();
+        };
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // Root view: the visible list is copied.
+        draw_frame(&mut app, &mut terminal);
+        let (root, _) = app.current_page_text();
+        assert!(root.contains("beta"), "{root}");
+        assert!(root.contains("remote-state"), "{root}");
+
+        // Workspace tab: the active tab is copied, not the hidden host list.
+        app.open_workspace_tab(0, WorkspaceTab::Overview);
+        draw_frame(&mut app, &mut terminal);
+        let (overview, _) = app.current_page_text();
+        assert!(overview.contains("[overview]"), "{overview}");
+        assert!(overview.contains("STATUS"), "{overview}");
+
+        // Help overlay is the smallest page while open.
+        press(&mut app, key(KeyCode::Char('?')));
+        draw_frame(&mut app, &mut terminal);
+        let (help, _) = app.current_page_text();
+        assert!(help.contains("host workspace keys"), "{help}");
+        assert!(help.contains("smallest visible page"), "{help}");
+        assert!(!help.contains("▌ beta"), "{help}");
+        assert!(!press(&mut app, ctrl_c));
+        assert!(app.help_open);
+        assert!(app.notice.is_some());
+        press(&mut app, key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert!(app.workspace.is_some());
+
+        // Esc backs out of the workspace to the root list.
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.workspace.is_none());
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+    }
+
+    #[test]
+    fn global_q_quits_and_esc_only_goes_back() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+
+        // Root page: Esc has nowhere to go back to, so it quits like q.
+        assert!(press(&mut app, key(KeyCode::Esc)));
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+
+        // Filter prompt still types q; Esc cancels the prompt.
+        press(&mut app, key(KeyCode::Char('/')));
+        press(&mut app, key(KeyCode::Char('q')));
+        assert_eq!(app.filter_input.as_deref(), Some("q"));
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.filter_input.is_none());
+
+        // Help: q quits fully without closing help; Esc closes help.
+        press(&mut app, key(KeyCode::Char('?')));
+        assert!(app.help_open);
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.help_open);
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(!app.help_open);
+
+        // Workspace: q quits fully without closing it; Esc goes back to list.
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.workspace.is_some());
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.workspace.is_some());
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.workspace.is_none());
+    }
+
     fn harness_probe_configured() -> harness_proxy::HarnessProxyProbe {
         use harness_proxy::{AgyWrapperState, HarnessProxyProbe, NO_PROXY_CANON};
         let url = "http://127.0.0.1:27890";
@@ -8800,7 +10240,7 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             assert!(panel.request_seq > 0);
         }
         assert!(app.modal_locked());
-        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
         assert!(app.workspace.is_some());
 
         let seq = app.harness_proxy_panel.as_ref().unwrap().request_seq;
@@ -9045,5 +10485,339 @@ AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
             "{shown}"
         );
         assert!(shown.contains("Enter apply  ·  Esc cancel"), "{shown}");
+    }
+
+    #[test]
+    fn footer_notice_stays_visible_with_long_workspace_hints() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("alpha", 0)]);
+        app.cfg.view = View::All;
+        app.opts.ssh = "/bin/false".into();
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.workspace.is_some());
+        app.notice = Some((
+            "audit-notice: Magpie TUI closed".into(),
+            Tone::Yellow,
+            Instant::now(),
+            Duration::from_secs(5),
+        ));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("audit-notice: Magpie TUI closed"), "{text}");
+        assert!(
+            text.contains("g gpu"),
+            "workspace hints still visible: {text}"
+        );
+
+        // A long notice clips cleanly at the configured width instead of
+        // pushing the footer over the screen edge.
+        app.notice = Some((
+            "long-notice-".repeat(20),
+            Tone::Red,
+            Instant::now(),
+            Duration::from_secs(5),
+        ));
+        app.width = 60;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("long-notice-"), "{text}");
+        assert!(text.contains("g gpu"), "{text}");
+    }
+
+    #[test]
+    fn workspace_swallows_unhandled_root_keys_and_scrolls_its_own_content() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("alpha", 0), card_host("beta", 0)]);
+        app.cfg.view = View::All;
+        app.opts.ssh = "/bin/false".into();
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.workspace.is_some());
+        let (need, total, sort, selected) = (
+            app.need_mib,
+            app.total_mib,
+            app.sort_free,
+            app.host_selected,
+        );
+        for c in ['+', '-', '[', ']', 's', 'i', 'u'] {
+            assert!(!press(&mut app, key(KeyCode::Char(c))));
+        }
+        assert_eq!(app.need_mib, need, "+ must not leak to the root list");
+        assert_eq!(app.total_mib, total, "[] must not leak to the root list");
+        assert_eq!(app.sort_free, sort, "s must not leak to the root list");
+        assert_eq!(app.host_selected, selected);
+        assert!(app.net_confirm.is_none());
+        assert!(app.agent_confirm.is_none());
+        assert!(app.agent_key_menu.is_none());
+        assert!(app.tui_request.is_none());
+
+        // Plain scrolling keys still move the workspace body.
+        press(&mut app, key(KeyCode::Char('d')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Data);
+        app.scroll = 0;
+        press(&mut app, key(KeyCode::Char('j')));
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.scroll, 2);
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert_eq!(app.scroll, 12);
+        press(&mut app, key(KeyCode::Up));
+        assert_eq!(app.scroll, 11);
+        press(&mut app, key(KeyCode::Char('g')));
+        assert_eq!(app.scroll, 0);
+        press(&mut app, key(KeyCode::Char('G')));
+        assert_eq!(app.scroll, u16::MAX);
+        press(&mut app, key(KeyCode::Home));
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn workspace_net_channel_clamps_before_acting() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![net_host("alpha", proxy::LocalStatus::Missing)]);
+        app.cfg.view = View::Agent;
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Char('4')));
+        app.workspace.as_mut().unwrap().selected_channel = usize::MAX;
+        press(&mut app, key(KeyCode::Enter));
+        let confirm = app.net_confirm.as_ref().expect("action plan");
+        assert_eq!(confirm.channel, *NetChannel::ALL.last().unwrap());
+    }
+
+    #[test]
+    fn agent_requests_explain_missing_and_failed_probes() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![Host::new("alpha".into())]);
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.notice.as_ref().unwrap().0.contains("no agent data yet"));
+        assert!(app.agent_key_menu.is_none());
+        assert!(app.agent_confirm.is_none());
+        press(&mut app, key(KeyCode::Char('t')));
+        assert!(app.notice.as_ref().unwrap().0.contains("no agent data yet"));
+        assert!(app.tui_request.is_none());
+        press(&mut app, key(KeyCode::Char('u')));
+        assert!(app.notice.as_ref().unwrap().0.contains("no agent data yet"));
+        assert!(app.agent_update_confirm.is_none());
+
+        let mut probe = full_agent_probe();
+        probe.ssh_error = Some("ssh down".into());
+        let mut app = agent_app(&roles, vec![agent_test_host("beta", probe)]);
+        app.open_workspace(0);
+        for c in ['a', 't', 'u'] {
+            press(&mut app, key(KeyCode::Char(c)));
+            let notice = &app.notice.as_ref().unwrap().0;
+            assert!(
+                notice.contains("agent probe failed: ssh down"),
+                "{c}: {notice}"
+            );
+        }
+        assert!(app.agent_key_menu.is_none());
+        assert!(app.agent_confirm.is_none());
+        assert!(app.tui_request.is_none());
+        assert!(app.agent_update_confirm.is_none());
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_visible_modal_or_root_list() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.agent_report = Some(AgentReport {
+            retry_installs: Vec::new(),
+            title: "Apply · alpha".into(),
+            steps: (0..40)
+                .map(|i| Step {
+                    ok: true,
+                    text: format!("step {i:02}"),
+                })
+                .collect(),
+            manual: Vec::new(),
+            notes: Vec::new(),
+        });
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let max = app.modal_scroll_max.get();
+        assert!(max > 0);
+
+        let root_before = app.scroll;
+        handle_mouse_scroll(&mut app, 3);
+        assert_eq!(app.modal_scroll, 3);
+        assert_eq!(
+            app.scroll, root_before,
+            "root list must not move under modal"
+        );
+        for _ in 0..100 {
+            handle_mouse_scroll(&mut app, 3);
+        }
+        assert_eq!(app.modal_scroll, max);
+        handle_mouse_scroll(&mut app, -3);
+        assert_eq!(app.modal_scroll, max.saturating_sub(3));
+        handle_mouse_scroll(&mut app, -10_000);
+        assert_eq!(app.modal_scroll, 0);
+
+        // No modal: the wheel scrolls the root list again.
+        app.agent_report = None;
+        app.scroll = 5;
+        handle_mouse_scroll(&mut app, 3);
+        assert_eq!(app.scroll, 8);
+        handle_mouse_scroll(&mut app, -3);
+        assert_eq!(app.scroll, 5);
+        assert_eq!(app.modal_scroll, 0);
+    }
+
+    #[test]
+    fn interactive_install_handoff_is_available_from_report_and_agent_tab() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.open_workspace(0);
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+
+        // Workspace Agent tab: `i` runs the selected core agent's tty installer.
+        press(&mut app, key(KeyCode::Char('i')));
+        let req = app
+            .install_request
+            .take()
+            .expect("Claude interactive install");
+        assert_eq!(req.alias, "alpha");
+        assert_eq!(req.id, "claude");
+        assert_eq!(req.title, "install Claude Code");
+        assert!(
+            req.script
+                .contains("rs_install_from_url_tty https://claude.ai/install.sh bash"),
+            "{}",
+            req.script
+        );
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char('i')));
+        let req = app.install_request.take().expect("Pi interactive install");
+        assert_eq!(req.id, "pi");
+        assert_eq!(req.title, "install Pi");
+        assert!(
+            req.script
+                .contains("rs_install_from_url_tty https://pi.dev/install.sh sh"),
+            "{}",
+            req.script
+        );
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_agent, 3);
+        press(&mut app, key(KeyCode::Char('i')));
+        assert!(app.install_request.is_none());
+        assert!(app
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("no automated interactive installer"));
+
+        // Report modal: `i` retries the first failed installer from the report.
+        app.agent_report = Some(AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: false,
+                text: "Install Pi: installer failed: No terminal detected".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+            retry_installs: vec![agent_ops::RetryInstall {
+                id: "pi".into(),
+                label: "Pi".into(),
+                script: "echo interactive-retry".into(),
+            }],
+        });
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("interactive installer available"), "{shown}");
+        assert!(shown.contains("i run installer interactively"), "{shown}");
+        assert!(!press(&mut app, key(KeyCode::Char('i'))));
+        let req = app.install_request.take().expect("report retry request");
+        assert_eq!(req.alias, "alpha");
+        assert_eq!(req.id, "pi");
+        assert_eq!(req.title, "install Pi");
+        assert_eq!(req.script, "echo interactive-retry");
+        assert!(app.agent_report.is_some(), "the report stays until closed");
+
+        // No retry entries: `i` is a no-op with a helpful notice.
+        app.agent_report.as_mut().unwrap().retry_installs.clear();
+        press(&mut app, key(KeyCode::Char('i')));
+        assert!(app.install_request.is_none());
+        assert!(app
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("no failed installer"));
+
+        // A host workspace is required for retry; without it, explain.
+        app.agent_report.as_mut().unwrap().retry_installs = vec![agent_ops::RetryInstall {
+            id: "pi".into(),
+            label: "Pi".into(),
+            script: "echo retry".into(),
+        }];
+        app.close_workspace();
+        press(&mut app, key(KeyCode::Char('i')));
+        assert!(app.install_request.is_none());
+        assert!(app
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("open the host workspace"));
+    }
+
+    #[test]
+    fn failed_install_retry_restores_checked_agents_and_models() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.open_workspace(0);
+        app.agent_checked.insert("pi".into());
+        app.agent_checked.insert("claude".into());
+        app.agent_models
+            .insert("pi".into(), "mac/group/demo".into());
+        app.apply_retry_selection = Some((app.agent_checked.clone(), app.agent_models.clone()));
+        let report = AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: false,
+                text: "Install Pi: installer failed: No terminal detected".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+            retry_installs: vec![agent_ops::RetryInstall {
+                id: "pi".into(),
+                label: "Pi".into(),
+                script: "echo".into(),
+            }],
+        };
+        finish_agent_done(&mut app, 0, AgentJobKind::Apply, report, None, None, None);
+        assert!(app.agent_checked.contains("pi"));
+        assert!(app.agent_checked.contains("claude"));
+        assert_eq!(
+            app.agent_models.get("pi").map(String::as_str),
+            Some("mac/group/demo")
+        );
+        assert!(app.apply_retry_selection.is_none());
+
+        // A failure without an interactive retry still clears transient state.
+        app.agent_checked.insert("pi".into());
+        app.agent_models
+            .insert("pi".into(), "mac/group/demo".into());
+        app.apply_retry_selection = Some((app.agent_checked.clone(), app.agent_models.clone()));
+        let report = AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: false,
+                text: "Provider mac: failed".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+            retry_installs: Vec::new(),
+        };
+        finish_agent_done(&mut app, 0, AgentJobKind::Apply, report, None, None, None);
+        assert!(app.agent_checked.is_empty());
+        assert!(app.agent_models.is_empty());
     }
 }

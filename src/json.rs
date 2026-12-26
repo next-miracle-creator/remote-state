@@ -18,13 +18,16 @@ pub fn render(
         .map(|h| host_json(h, roles, settings, magpie))
         .collect();
     let online: Vec<&Host> = hosts.iter().filter(|h| h.online).collect();
-    let gpu_count: usize = online.iter().map(|h| h.gpus.len()).sum();
-    let idle_gpus: usize = online
+    // Only hosts whose GPU domain answered completely contribute GPU counts.
+    // An unknown GPU state is neither zero nor a fit; counting it either way
+    // would lie, so it is excluded here (per-host objects still say unknown).
+    let gpu_known: Vec<&Host> = hosts
         .iter()
-        .flat_map(|h| h.gpus.iter())
-        .filter(|g| headroom(g) == Headroom::Idle)
-        .count();
-    let max_free_mib = online
+        .filter(|h| h.online && h.gpu_capacity_known())
+        .collect();
+    let gpu_count: usize = gpu_known.iter().map(|h| h.gpus.len()).sum();
+    let idle_gpus: usize = gpu_known.iter().map(|h| h.idle_gpus()).sum();
+    let max_free_mib = gpu_known
         .iter()
         .flat_map(|h| h.gpus.iter())
         .filter_map(gpu_free_mib)
@@ -32,6 +35,7 @@ pub fn render(
     let summary = json!({
         "hosts_total": hosts.len(),
         "hosts_online": online.len(),
+        "hosts_gpu_known": gpu_known.len(),
         "gpu_count": gpu_count,
         "idle_gpus": idle_gpus,
         "max_free_mib": max_free_mib,
@@ -54,6 +58,35 @@ fn headroom_str(h: Headroom) -> &'static str {
         Headroom::Busy => "busy",
         Headroom::Unknown => "unknown",
     }
+}
+
+/// Structured probe status plus the legacy `probe_complete`/`probe_warnings`
+/// pair kept for schema_version 1 compatibility. The legacy values are now
+/// derived from the structured status, never stored separately.
+fn probe_json(h: &Host) -> (bool, Value, Vec<String>) {
+    let p = &h.probe;
+    let warnings: Vec<Value> = p
+        .warnings
+        .iter()
+        .map(|w| {
+            json!({
+                "domain": w.domain.as_str(),
+                "kind": w.kind.as_str(),
+                "target": w.target,
+                "message": w.message,
+                "text": w.text(),
+            })
+        })
+        .collect();
+    let value = json!({
+        "system": p.system.as_str(),
+        "gpu": p.gpu.as_str(),
+        "processes": p.processes.as_str(),
+        "storage": p.storage.as_str(),
+        "complete": p.complete(),
+        "warnings": warnings,
+    });
+    (p.complete(), value, p.warning_texts())
 }
 
 fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieSettings) -> Value {
@@ -84,11 +117,7 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
     let free: Vec<i64> = h.gpus.iter().filter_map(gpu_free_mib).collect();
     let max_free_mib = free.iter().copied().max();
     let pool_free_mib: i64 = free.iter().sum();
-    let idle_gpus = h
-        .gpus
-        .iter()
-        .filter(|g| headroom(g) == Headroom::Idle)
-        .count();
+    let idle_gpus = h.idle_gpus();
     let gpu_count = h.gpus.len();
     let procs: Vec<Value> = h
         .procs
@@ -120,6 +149,7 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
         })
         .collect();
 
+    let (probe_complete, probe_value, probe_warnings) = probe_json(h);
     if h.online {
         if let Some(i) = &h.info {
             json!({
@@ -127,6 +157,9 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
                 "online": true,
                 "error": null,
                 "probe_ms": h.probe_ms,
+                "probe_complete": probe_complete,
+                "probe_warnings": probe_warnings,
+                "probe": probe_value,
                 "hostname": i.hostname,
                 "kernel": i.kernel,
                 "nproc": i.nproc,
@@ -150,6 +183,9 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
                 "online": true,
                 "error": null,
                 "probe_ms": h.probe_ms,
+                "probe_complete": probe_complete,
+                "probe_warnings": probe_warnings,
+                "probe": probe_value,
                 "hostname": null,
                 "kernel": null,
                 "nproc": null,
@@ -174,6 +210,9 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
             "online": false,
             "error": h.error.clone().unwrap_or_else(|| "unreachable".into()),
             "probe_ms": h.probe_ms,
+            "probe_complete": probe_complete,
+            "probe_warnings": probe_warnings,
+            "probe": probe_value,
             "hostname": null,
             "kernel": null,
             "nproc": null,
@@ -474,13 +513,22 @@ fn magpie_json(h: &Host, settings: &MagpieSettings) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Gpu, Host};
+    use crate::model::{Domain, DomainState, Gpu, Host, ProbeWarning, WarningKind};
     use std::path::Path;
 
     #[test]
     fn includes_derived_availability_fields() {
         let mut h = Host::new("h".into());
         h.online = true;
+        h.probe.system = DomainState::Ok;
+        h.probe.gpu = DomainState::Ok;
+        h.probe.processes = DomainState::Ok;
+        h.probe.storage = DomainState::Ok;
+        h.probe.warnings = vec![ProbeWarning::new(
+            Domain::Storage,
+            WarningKind::Timeout,
+            "/nas0 probe timed out",
+        )];
         h.gpus = vec![
             Gpu {
                 index: 0,
@@ -519,5 +567,8 @@ mod tests {
         assert_eq!(host["gpus"][0]["free_mib"], 40960);
         assert_eq!(host["gpus"][0]["headroom"], "idle");
         assert_eq!(host["gpus"][1]["headroom"], "busy");
+        assert_eq!(host["probe_complete"], true);
+        assert_eq!(host["probe"]["storage"], "ok");
+        assert_eq!(host["probe_warnings"][0], "storage: /nas0 probe timed out");
     }
 }

@@ -360,6 +360,11 @@ pub struct LocalService {
     /// Last meaningful line from the LaunchAgent's stderr log, read only when
     /// the job is not running to explain why it stopped.
     pub last_error: Option<String>,
+    /// Non-zero exit status reported by `launchctl list` for a loaded but not
+    /// running job. With KeepAlive this is the crash-loop signature.
+    pub last_exit: Option<i32>,
+    /// LaunchAgent runs the remote tunnel-owner helper (K1), not old `ssh -N`.
+    pub owner_helper: bool,
 }
 
 impl LocalService {
@@ -375,7 +380,15 @@ impl LocalService {
             stderr: None,
             parse_error: None,
             last_error: None,
+            last_exit: None,
+            owner_helper: false,
         }
+    }
+
+    /// launchd is likely retrying this job: loaded, not running, and the last
+    /// exit status was non-zero.
+    pub fn crash_looping(&self) -> bool {
+        self.status == LocalStatus::Stopped && self.last_exit.is_some_and(|code| code != 0)
     }
 
     /// Token identifying the local state a remote check belongs to. Running
@@ -552,6 +565,7 @@ pub(crate) fn scan_local_prefix(
                     }
                     local.program = p.args.first().map(|s| clean(s));
                     local.forward = forward_from_args(&p.args);
+                    local.owner_helper = crate::tunnel_owner::args_have_owner_helper(&p.args);
                     local.stdout = p.stdout.map(|s| clean(&s));
                     local.stderr = p.stderr.map(|s| clean(&s));
                     if p.args.is_empty() {
@@ -568,7 +582,11 @@ pub(crate) fn scan_local_prefix(
                 local.status = LocalStatus::Running;
                 local.pid = Some(*pid);
             }
-            _ => local.status = LocalStatus::Stopped,
+            Some((None, status)) => {
+                local.status = LocalStatus::Stopped;
+                local.last_exit = *status;
+            }
+            None => local.status = LocalStatus::Stopped,
         }
         if local.status == LocalStatus::Stopped {
             local.last_error = local.stderr.as_deref().and_then(read_last_launch_error);
@@ -938,7 +956,7 @@ impl Health {
     }
 }
 
-/// Compact answer used by the host-heading badge in `all`/`gpu`.
+/// Compact answer used by the host-heading badge in `all`/`gpu`/`reserve`.
 /// The detailed `Health` distinctions are shown in the `net` view and JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardState {
@@ -1110,7 +1128,13 @@ impl ProxyState {
         // Not usable (or not confirmed): diagnose the forwarding service.
         match self.local.status {
             LocalStatus::Missing => Health::Missing,
-            LocalStatus::Stopped => Health::Stopped,
+            LocalStatus::Stopped => {
+                if self.local.crash_looping() {
+                    Health::Fail
+                } else {
+                    Health::Stopped
+                }
+            }
             LocalStatus::Running => match &self.remote.last {
                 None => {
                     if has_warn {
@@ -1316,6 +1340,8 @@ mod tests {
             stderr: None,
             parse_error: None,
             last_error: None,
+            last_exit: None,
+            owner_helper: false,
         };
         let checked_at = probe.as_ref().map(|_| "12:00:00".into());
         ProxyState {

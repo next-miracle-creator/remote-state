@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::agent::{self, AgentProbe, AGENT_IDS};
+use crate::agent::{self, AgentProbe, AgentRow, AGENT_IDS};
 use crate::magpie::ProviderCheck;
 use crate::probe::SshOpts;
 use crate::proxy_ops::OpContext;
@@ -45,8 +45,9 @@ pub trait RemoteExec {
 
 pub struct SshExec<'a> {
     pub opts: &'a SshOpts,
-    /// Set by the UI on Ctrl-C while an operation is running. The current
-    /// SSH child is killed and later scripts are not started.
+    /// Set by the UI on Ctrl-X while an operation is running. The current
+    /// SSH child is killed, its remote runner stops the remote process group
+    /// when the control stdin closes, and later scripts are not started.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -64,6 +65,166 @@ pub fn shell_quote(s: &str) -> String {
     out
 }
 
+/// Remote-side runner for every `SshExec` script. It reads the script lines
+/// from stdin up to a unique delimiter, keeps the rest of stdin open as a
+/// control channel, runs the script in its own session/process group when
+/// `setsid` (Linux) or `perl` (macOS) is available, and kills that whole group
+/// on an explicit remote deadline, on EOF of the control channel (local SSH
+/// client died, Ctrl-X cancel, app quit), or when the runner itself is
+/// signalled. This prevents installers/curl from surviving as orphan remote
+/// processes after the local client goes away. Script text is evaluated from a
+/// shell variable and secret gateway keys are piped to the child on stdin, so
+/// neither is placed in the local ssh argv.
+const REMOTE_RUNNER: &str = r#"
+RS_LIMIT=$1
+RS_DISPLAY=$2
+RS_HAS_SECRET=$3
+RS_DELIM=$4
+RS_SCRIPT=
+while IFS= read -r rs_line; do
+    if [ "$rs_line" = "$RS_DELIM" ]; then
+        break
+    fi
+    RS_SCRIPT="${RS_SCRIPT}${rs_line}
+"
+done
+RS_SECRET=
+if [ "$RS_HAS_SECRET" = 1 ]; then
+    IFS= read -r RS_SECRET || RS_SECRET=
+fi
+exec 4<&0
+RS_JOB=
+RS_TMON=
+RS_EMON=
+rs_stop_job() {
+    [ -n "$RS_JOB" ] || return 0
+    kill -TERM "-$RS_JOB" 2>/dev/null || kill -TERM "$RS_JOB" 2>/dev/null
+    sleep 1
+    kill -KILL "-$RS_JOB" 2>/dev/null || kill -KILL "$RS_JOB" 2>/dev/null
+}
+rs_abort() {
+    rs_stop_job
+    [ -n "$RS_TMON" ] && kill "$RS_TMON" 2>/dev/null
+    [ -n "$RS_EMON" ] && kill "$RS_EMON" 2>/dev/null
+    exit 143
+}
+trap 'rs_abort' HUP INT TERM
+RS_EVAL='s=$RS_SCRIPT; unset RS_SCRIPT; eval "$s"'
+RS_MODE=plain
+if command -v setsid >/dev/null 2>&1; then
+    RS_MODE=setsid
+elif command -v perl >/dev/null 2>&1; then
+    RS_MODE=perl
+fi
+if [ "$RS_HAS_SECRET" = 1 ]; then
+    if [ "$RS_MODE" = setsid ]; then
+        printf '%s\n' "$RS_SECRET" | RS_SCRIPT="$RS_SCRIPT" setsid sh -c "$RS_EVAL" sh &
+    elif [ "$RS_MODE" = perl ]; then
+        printf '%s\n' "$RS_SECRET" | RS_SCRIPT="$RS_SCRIPT" perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die "exec: $!\n"' -- sh -c "$RS_EVAL" sh &
+    else
+        printf '%s\n' "$RS_SECRET" | RS_SCRIPT="$RS_SCRIPT" sh -c "$RS_EVAL" sh &
+    fi
+else
+    if [ "$RS_MODE" = setsid ]; then
+        RS_SCRIPT="$RS_SCRIPT" setsid sh -c "$RS_EVAL" sh </dev/null &
+    elif [ "$RS_MODE" = perl ]; then
+        RS_SCRIPT="$RS_SCRIPT" perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die "exec: $!\n"' -- sh -c "$RS_EVAL" sh </dev/null &
+    else
+        RS_SCRIPT="$RS_SCRIPT" sh -c "$RS_EVAL" sh </dev/null &
+    fi
+fi
+RS_JOB=$!
+RS_SECRET=
+(
+    trap 'exit 0' TERM HUP INT
+    while IFS= read -r rs_extra <&4; do :; done
+    if kill -0 "$RS_JOB" 2>/dev/null; then
+        kill -TERM "-$RS_JOB" 2>/dev/null || kill -TERM "$RS_JOB" 2>/dev/null
+        sleep 1
+        kill -KILL "-$RS_JOB" 2>/dev/null || kill -KILL "$RS_JOB" 2>/dev/null
+    fi
+) </dev/null >/dev/null 2>&1 &
+RS_EMON=$!
+# The timeout watcher must not hold the job's stdout/stderr open after the
+# runner is gone, so it only signals via its exit status (42 = timed out).
+(
+    trap '' PIPE
+    rs_sleep=
+    trap 'if [ -n "$rs_sleep" ]; then kill "$rs_sleep" 2>/dev/null; fi; exit 0' TERM HUP INT
+    sleep "$RS_LIMIT" </dev/null >/dev/null 2>&1 &
+    rs_sleep=$!
+    wait "$rs_sleep"
+    trap '' TERM HUP INT
+    kill -TERM "-$RS_JOB" 2>/dev/null || kill -TERM "$RS_JOB" 2>/dev/null
+    sleep 1
+    kill -KILL "-$RS_JOB" 2>/dev/null || kill -KILL "$RS_JOB" 2>/dev/null
+    exit 42
+) </dev/null >/dev/null 2>&1 &
+RS_TMON=$!
+wait "$RS_JOB"
+RS_RC=$?
+trap - HUP INT TERM
+kill -TERM "$RS_TMON" "$RS_EMON" 2>/dev/null
+wait "$RS_TMON" 2>/dev/null
+RS_TRC=$?
+wait "$RS_EMON" 2>/dev/null
+if [ "$RS_TRC" = 42 ]; then
+    printf 'RS:\ttimed out after %ss\n' "$RS_DISPLAY"
+fi
+exit "$RS_RC"
+"#;
+
+/// Seconds the local client waits after the remote deadline before killing
+/// ssh itself. Keeping a small gap lets the remote runner print its timeout
+/// line and clean up its process group first.
+const REMOTE_TIMEOUT_GRACE_SECS: u64 = 5;
+
+fn script_delimiter(script: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let token = format!("__RS_SCRIPT_END_{:x}_{:x}_{:x}__", t, std::process::id(), n);
+        if !script.lines().any(|line| line == token) {
+            return token;
+        }
+    }
+}
+
+fn remote_command(script: &str, stdin_secret: Option<&str>, timeout: Duration) -> (String, String) {
+    let secs = timeout.as_secs().max(1);
+    let limit = if secs > REMOTE_TIMEOUT_GRACE_SECS {
+        secs.saturating_sub(REMOTE_TIMEOUT_GRACE_SECS).max(1)
+    } else {
+        secs
+    };
+    let delimiter = script_delimiter(script);
+    let has_secret = if stdin_secret.is_some() { 1 } else { 0 };
+    let remote_cmd = format!(
+        "sh -c {} rs {} {} {} {}",
+        shell_quote(REMOTE_RUNNER),
+        limit,
+        secs,
+        has_secret,
+        shell_quote(&delimiter)
+    );
+    let mut payload = String::with_capacity(script.len() + delimiter.len() + 32);
+    payload.push_str(script);
+    if !script.is_empty() && !script.ends_with('\n') {
+        payload.push('\n');
+    }
+    payload.push_str(&delimiter);
+    payload.push('\n');
+    if let Some(secret) = stdin_secret {
+        payload.push_str(secret);
+        payload.push('\n');
+    }
+    (remote_cmd, payload)
+}
+
 impl<'a> RemoteExec for SshExec<'a> {
     fn run_script(
         &self,
@@ -72,23 +233,14 @@ impl<'a> RemoteExec for SshExec<'a> {
         stdin_secret: Option<&str>,
         timeout: Duration,
     ) -> Result<CmdResult, String> {
-        // Without a secret, sh reads the script from stdin. With a secret the
-        // script is passed as a quoted -c argument (never containing the
-        // secret) so stdin stays free for the secret itself.
-        let (remote_cmd, stdin_data) = match stdin_secret {
-            Some(secret) => (
-                format!("sh -c {}", shell_quote(script)),
-                format!("{secret}\n"),
-            ),
-            None => ("sh -s".to_string(), script.to_string()),
-        };
+        let (remote_cmd, stdin_data) = remote_command(script, stdin_secret, timeout);
         let cancelled = || {
             self.cancel
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
         };
         if cancelled() {
-            return Err("cancelled by Ctrl-C".into());
+            return Err("cancelled by Ctrl-X".into());
         }
         let mut cmd = Command::new(&self.opts.ssh);
         cmd.args(self.opts.args())
@@ -98,8 +250,14 @@ impl<'a> RemoteExec for SshExec<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("cannot run ssh: {e}"))?;
-        if let Some(mut si) = child.stdin.take() {
+        // Keep the write end open while the remote runner is alive: EOF on
+        // this pipe is the out-of-band signal that makes the remote wrapper
+        // kill its process group when the local ssh client dies or is
+        // cancelled. Closing it early would look like a client disconnect.
+        let mut stdin_pipe = child.stdin.take();
+        if let Some(si) = stdin_pipe.as_mut() {
             let _ = si.write_all(stdin_data.as_bytes());
+            let _ = si.flush();
         }
         let mut out_pipe = child.stdout.take().unwrap();
         let out_h = std::thread::spawn(move || {
@@ -122,12 +280,14 @@ impl<'a> RemoteExec for SshExec<'a> {
                 Ok(None) => {
                     if cancelled() {
                         aborted = true;
+                        stdin_pipe = None;
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
                     }
                     if Instant::now() >= deadline {
                         timed_out = true;
+                        stdin_pipe = None;
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -137,10 +297,11 @@ impl<'a> RemoteExec for SshExec<'a> {
                 Err(_) => break None,
             }
         };
+        drop(stdin_pipe);
         let stdout = out_h.join().unwrap_or_default();
         let stderr = err_h.join().unwrap_or_default();
         if aborted {
-            return Err("cancelled by Ctrl-C".into());
+            return Err("cancelled by Ctrl-X".into());
         }
         if timed_out {
             return Err(format!("timed out after {}s", timeout.as_secs()));
@@ -217,6 +378,67 @@ rs_fetch() {{
 MAGPIE="$HOME/.local/bin/magpie"
 if [ ! -x "$MAGPIE" ]; then MAGPIE=$(command -v magpie 2>/dev/null || true); fi
 rs_need_magpie() {{ [ -n "$MAGPIE" ] && [ -x "$MAGPIE" ] || rs_fail "magpie is not installed"; }}
+rs_install_from_url() {{
+    rs_url=$1
+    rs_interp=$2
+    shift 2
+    rs_tmpfile || rs_fail "could not create a private temporary download file"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    ok=0
+    proxy_attempt=""
+    if [ "$USE_PROXY" = 1 ]; then
+        if proxy_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --proxy "$PROXY_URL" "$rs_url" -o "$tmp"; then
+            if proxy_out=$(proxy_env env CI=1 TERM=dumb NO_COLOR=1 "$@" "$rs_interp" "$tmp" </dev/null 2>&1); then
+                ok=1
+            else
+                proxy_attempt="installer failed: $(rs_tail "$proxy_out")"
+            fi
+        else
+            proxy_attempt="proxy download failed"
+        fi
+        [ "$ok" = 1 ] || rs_msg "$proxy_attempt; retrying directly"
+    fi
+    if [ "$ok" != 1 ]; then
+        if direct_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 "$rs_url" -o "$tmp"; then
+            if direct_out=$(direct_env env CI=1 TERM=dumb NO_COLOR=1 "$@" "$rs_interp" "$tmp" </dev/null 2>&1); then
+                ok=1
+            else
+                rs_fail "installer failed: $(rs_tail "$direct_out")"
+            fi
+        else
+            if [ -n "$proxy_attempt" ]; then
+                rs_fail "$proxy_attempt; direct download also failed"
+            else
+                rs_fail "could not download the installer"
+            fi
+        fi
+    fi
+    rs_msg "installed"
+}}
+# Interactive installer variant: runs on a real remote tty with stdin/stdout
+# attached, so vendor installers can show prompts and wait for answers.
+rs_install_from_url_tty() {{
+    rs_url=$1
+    rs_interp=$2
+    shift 2
+    rs_tmpfile || rs_fail "could not create a private temporary download file"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    use_proxy_here=0
+    if [ "$USE_PROXY" = 1 ]; then
+        if proxy_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --proxy "$PROXY_URL" "$rs_url" -o "$tmp"; then
+            use_proxy_here=1
+        fi
+    fi
+    if [ "$use_proxy_here" != 1 ]; then
+        direct_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 "$rs_url" -o "$tmp" || rs_fail "could not download the installer"
+    fi
+    if [ "$use_proxy_here" = 1 ]; then
+        proxy_env env "$@" "$rs_interp" "$tmp" || rs_fail "installer failed"
+    else
+        direct_env env "$@" "$rs_interp" "$tmp" || rs_fail "installer failed"
+    fi
+    rs_msg "installed"
+}}
 "#
     )
 }
@@ -229,13 +451,13 @@ trap 'rm -f "$tmp"' EXIT HUP INT TERM
 ok=0
 if [ "$USE_PROXY" = 1 ]; then
     if proxy_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --proxy "$PROXY_URL" https://usemagpie.ai/install.sh -o "$tmp"; then
-        if rs_try proxy_env sh "$tmp" --tui --proxy "$PROXY_URL"; then ok=1; fi
+        if rs_try proxy_env sh "$tmp" --tui --proxy "$PROXY_URL" </dev/null; then ok=1; fi
     fi
     [ "$ok" = 1 ] || rs_msg "proxy install failed; trying directly"
 fi
 if [ "$ok" != 1 ]; then
     direct_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 https://usemagpie.ai/install.sh -o "$tmp" || rs_fail "could not download the Magpie installer"
-    rs_try direct_env sh "$tmp" --tui || rs_fail "Magpie installer failed"
+    rs_try direct_env sh "$tmp" --tui </dev/null || rs_fail "Magpie installer failed"
 fi
 if [ ! -x "$HOME/.local/bin/magpie" ] && ! command -v magpie >/dev/null 2>&1; then
     rs_fail "installer finished but magpie was not found in ~/.local/bin"
@@ -369,98 +591,80 @@ rs_msg "provider models refreshed"
     )
 }
 
-fn curl_script_install(url: &str, interpreter: &str, prelude: &str) -> String {
-    format!(
-        r#"{prelude}
-rs_tmpfile || rs_fail "could not create a private temporary download file"
-trap 'rm -f "$tmp"' EXIT HUP INT TERM
-ok=0
-if [ "$USE_PROXY" = 1 ]; then
-    if proxy_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --proxy "$PROXY_URL" {url} -o "$tmp"; then
-        if rs_try proxy_env {interpreter} "$tmp"; then ok=1; fi
-    fi
-    [ "$ok" = 1 ] || rs_msg "proxy install failed; retrying directly"
-fi
-if [ "$ok" != 1 ]; then
-    direct_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 {url} -o "$tmp" || rs_fail "could not download the installer"
-    rs_try direct_env {interpreter} "$tmp" || rs_fail "installer failed"
-fi
-rs_msg "installed"
-"#
-    )
-}
-
-pub fn script_install_agent(id: &str, proxy_port: Option<u16>) -> Result<String, String> {
+fn script_install_agent_mode(
+    id: &str,
+    proxy_port: Option<u16>,
+    interactive: bool,
+) -> Result<String, String> {
     let pre = prelude(proxy_port);
+    let install = if interactive {
+        "rs_install_from_url_tty"
+    } else {
+        "rs_install_from_url"
+    };
     let script = match id {
-        "claude" => curl_script_install("https://claude.ai/install.sh", "bash", &pre),
+        "claude" => format!("{pre}\n{install} https://claude.ai/install.sh bash\n"),
         "codex" => format!(
             r#"{pre}
 brew_bin=""
-if command -v brew >/dev/null 2>&1; then
-    brew_bin=$(command -v brew)
-elif [ -x /opt/homebrew/bin/brew ]; then
-    brew_bin=/opt/homebrew/bin/brew
-elif [ -x /usr/local/bin/brew ]; then
-    brew_bin=/usr/local/bin/brew
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    if command -v brew >/dev/null 2>&1; then
+        brew_bin=$(command -v brew)
+    elif [ -x /opt/homebrew/bin/brew ]; then
+        brew_bin=/opt/homebrew/bin/brew
+    elif [ -x /usr/local/bin/brew ]; then
+        brew_bin=/usr/local/bin/brew
+    fi
 fi
-if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && [ -n "$brew_bin" ]; then
-    rs_run_net "$brew_bin" install --cask codex >/dev/null 2>&1 || rs_fail "brew install --cask codex failed"
+if [ -n "$brew_bin" ] && rs_run_net env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 "$brew_bin" install --cask codex </dev/null >/dev/null 2>&1; then
     rs_msg "installed with Homebrew"
 else
-    rs_tmpfile || rs_fail "could not create a private temporary download file"
-    trap 'rm -f "$tmp"' EXIT HUP INT TERM
-    ok=0
-    if [ "$USE_PROXY" = 1 ]; then
-        if proxy_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --proxy "$PROXY_URL" https://chatgpt.com/codex/install.sh -o "$tmp"; then
-            if rs_try proxy_env sh "$tmp"; then ok=1; fi
-        fi
-        [ "$ok" = 1 ] || rs_msg "proxy install failed; retrying directly"
+    if [ -n "$brew_bin" ]; then
+        rs_msg "Homebrew install failed; retrying with the Codex installer"
     fi
-    if [ "$ok" != 1 ]; then
-        direct_env curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 https://chatgpt.com/codex/install.sh -o "$tmp" || rs_fail "could not download the Codex installer"
-        rs_try direct_env sh "$tmp" || rs_fail "Codex installer failed"
-    fi
-    rs_msg "installed"
+    {install} https://chatgpt.com/codex/install.sh sh CODEX_NON_INTERACTIVE=1
 fi
-"#,
-            pre = pre
+"#
         ),
-        "pi" => format!(
-            r#"{pre}
-pkg=@earendil-works/pi-coding-agent
-installed=0
-if command -v bun >/dev/null 2>&1; then
-    if rs_run_net bun add -g "$pkg" >/dev/null 2>&1; then installed=1; rs_msg "installed with bun"; fi
-fi
-if [ "$installed" != 1 ] && command -v yarn >/dev/null 2>&1; then
-    ymajor=$(yarn --version 2>/dev/null | cut -d. -f1)
-    if [ "$ymajor" = "1" ]; then
-        if rs_run_net yarn global add "$pkg" >/dev/null 2>&1; then installed=1; rs_msg "installed with yarn"; fi
-    fi
-fi
-if [ "$installed" != 1 ] && command -v pnpm >/dev/null 2>&1; then
-    if rs_run_net pnpm add -g "$pkg" >/dev/null 2>&1; then installed=1; rs_msg "installed with pnpm"; fi
-fi
-if [ "$installed" != 1 ] && command -v npm >/dev/null 2>&1; then
-    pref=$(npm prefix -g 2>/dev/null)
-    if [ -z "$pref" ] || {{ [ ! -w "$pref" ] && [ ! -w "$pref/lib/node_modules" ]; }}; then
-        rs_fail "npm global prefix ${{pref:-unknown}} is not writable; not using sudo — configure a user-writable prefix or install Node in your home"
-    fi
-    if rs_run_net npm install -g "$pkg" >/dev/null 2>&1; then installed=1; rs_msg "installed with npm"; fi
-fi
-if [ "$installed" != 1 ]; then
-    if ! command -v bun >/dev/null 2>&1 && ! command -v yarn >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1 && ! command -v npm >/dev/null 2>&1; then
-        rs_fail "no supported package manager (bun, yarn, pnpm, npm) found"
-    fi
-    rs_fail "package manager install failed"
-fi
-"#,
-            pre = pre
-        ),
+        "pi" => format!("{pre}\n{install} https://pi.dev/install.sh sh\n"),
         _ => return Err(format!("no automated installer for agent '{id}'")),
     };
     Ok(script)
+}
+
+pub fn script_install_agent(id: &str, proxy_port: Option<u16>) -> Result<String, String> {
+    script_install_agent_mode(id, proxy_port, false)
+}
+
+/// Installer script for an interactive framed-terminal handoff: the same
+/// official installer, but run with stdin/stdout on the remote tty and without
+/// CI/TERM=dumb so prompts (for example Pi asking to install Node.js) work.
+pub fn script_install_agent_interactive(
+    id: &str,
+    proxy_port: Option<u16>,
+) -> Result<String, String> {
+    script_install_agent_mode(id, proxy_port, true)
+}
+
+/// Static title for the framed interactive installer modal.
+pub fn interactive_install_title(id: &str) -> &'static str {
+    match id {
+        "claude" => "install Claude Code",
+        "pi" => "install Pi",
+        "codex" => "install Codex",
+        _ => "interactive installer",
+    }
+}
+
+/// SSH arguments for an interactive installer handoff over a remote tty. The
+/// install script carries no secrets (gateway secrets are only used in the
+/// separate provider-key step), so it is safely passed as the remote command.
+pub fn interactive_install_args(opts: &SshOpts, alias: &str, script: &str) -> Vec<String> {
+    let remote_cmd = format!("sh -c {}", shell_quote(script));
+    let mut args = opts.tty_args();
+    args.push(alias.to_string());
+    args.push(remote_cmd);
+    args
 }
 
 /// Validate a model reference picked for wiring. Only mac/... models are
@@ -514,6 +718,16 @@ pub struct Step {
     pub text: String,
 }
 
+/// A failed CLI install that can be retried interactively in a framed remote
+/// tty so the user can answer vendor prompts (for example Pi offering to
+/// install Node.js/npm). `script` contains no secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryInstall {
+    pub id: String,
+    pub label: String,
+    pub script: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentReport {
     pub title: String,
@@ -525,6 +739,9 @@ pub struct AgentReport {
     /// Non-fatal follow-up notes (for example a stale daemon unit after an
     /// update). Shown in yellow, never counted as failed steps.
     pub notes: Vec<String>,
+    /// Failed installer steps that can be retried interactively from the
+    /// report modal (`i`), in the order they failed.
+    pub retry_installs: Vec<RetryInstall>,
 }
 
 impl AgentReport {
@@ -662,7 +879,7 @@ pub(crate) fn run_step(
 
 // --------------------------------------------------------------- apply -----
 
-const T_INSTALL: Duration = Duration::from_secs(360);
+const T_INSTALL: Duration = Duration::from_secs(1200);
 const T_UPDATE: Duration = Duration::from_secs(660);
 const T_DAEMON: Duration = Duration::from_secs(90);
 const T_PROVIDER: Duration = Duration::from_secs(90);
@@ -694,6 +911,7 @@ pub fn apply_remote(
     progress: &dyn Fn(&str),
 ) -> AgentReport {
     let mut steps: Vec<Step> = Vec::new();
+    let mut retry_installs: Vec<RetryInstall> = Vec::new();
     let root = agent::desired_root(tunnel_port);
     let pproxy = proxy_port;
 
@@ -959,17 +1177,21 @@ pub fn apply_remote(
             text: "Agents: skipped because Magpie / provider mac is not ready".into(),
         });
     }
-    let mut target_rows = active_probe.rows_or_core();
-    for id in checked {
-        if !target_rows.iter().any(|r| r.id == *id) {
-            target_rows.push(active_probe.row(id));
+    // Iterate the explicit selection, deduplicated. Detection is not
+    // connection: a row that was not explicitly checked must never be
+    // installed or wired here, even when the probe rows change after the
+    // Magpie/provider steps.
+    let mut selected_rows = Vec::new();
+    if agents_ready {
+        for id in checked {
+            if selected_rows.iter().any(|r: &AgentRow| r.id == *id) {
+                continue;
+            }
+            selected_rows.push(active_probe.row(id));
         }
     }
-    for row in &target_rows {
+    for row in &selected_rows {
         let id = row.id.as_str();
-        if !agents_ready || !checked.iter().any(|c| c == id) {
-            continue;
-        }
         let mut installed = row.installed;
         if !installed {
             if id == "agy" || !agent::is_core_agent(id) {
@@ -992,17 +1214,25 @@ pub fn apply_remote(
                     continue;
                 }
             };
+            let install_label = format!("Install {}", row.display_name());
             installed = run_step(
                 exec,
                 alias,
                 &mut steps,
                 progress,
-                &format!("Install {}", row.display_name()),
+                &install_label,
                 &script,
                 None,
                 T_INSTALL,
             );
             if !installed {
+                if let Ok(retry_script) = script_install_agent_interactive(id, pproxy) {
+                    retry_installs.push(RetryInstall {
+                        id: id.to_string(),
+                        label: row.display_name(),
+                        script: retry_script,
+                    });
+                }
                 continue;
             }
         }
@@ -1052,9 +1282,7 @@ pub fn apply_remote(
             T_WIRE,
         );
     }
-    let any_checked = target_rows
-        .iter()
-        .any(|r| checked.iter().any(|c| c == &r.id));
+    let any_checked = !selected_rows.is_empty();
     if agents_ready && !any_checked {
         steps.push(Step {
             ok: true,
@@ -1073,6 +1301,7 @@ pub fn apply_remote(
         steps,
         manual: manual_apply_guide(tunnel_port, pproxy, checked, models, Some(before)),
         notes,
+        retry_installs,
     }
 }
 
@@ -1241,35 +1470,19 @@ pub fn tui_remote_command(program: Option<&str>, proxy_port: Option<u16>) -> Str
     }
 }
 
-/// Interactive handoff: run `magpie tui` on the remote with a TTY. The caller
-/// must have restored the terminal before calling and re-enters the TUI after.
-pub fn run_magpie_tui(
+/// SSH arguments for the embedded `magpie tui` modal: isolated SSH options
+/// with a remote pseudo-terminal (`-t`), the alias, then the remote command.
+pub fn magpie_tui_args(
     opts: &SshOpts,
     alias: &str,
     program: Option<&str>,
     proxy_port: Option<u16>,
-) -> Result<(), String> {
-    let mut args: Vec<String> = opts
-        .args()
-        .into_iter()
-        .filter(|a| a != "RequestTTY=no")
-        .collect();
-    args.push("-t".into());
-    args.push(alias.to_string());
+) -> Vec<String> {
     let remote_cmd = tui_remote_command(program, proxy_port);
+    let mut args = opts.tty_args();
+    args.push(alias.to_string());
     args.push(remote_cmd);
-    let status = Command::new(&opts.ssh)
-        .args(&args)
-        .status()
-        .map_err(|e| format!("cannot run ssh: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "magpie tui exited with status {}",
-            status.code().unwrap_or(-1)
-        ))
-    }
+    args
 }
 
 pub fn update_remote(
@@ -1291,6 +1504,7 @@ pub fn update_remote(
         T_UPDATE,
     );
     AgentReport {
+        retry_installs: Vec::new(),
         title: format!("Update Magpie · {alias}"),
         steps,
         manual: manual_update_guide(proxy_port),
@@ -1514,7 +1728,10 @@ exit 0
         for id in ["claude", "codex", "pi"] {
             scripts.push(script_install_agent(id, Some(7897)).unwrap());
             scripts.push(script_install_agent(id, None).unwrap());
+            scripts.push(script_install_agent_interactive(id, Some(7897)).unwrap());
+            scripts.push(script_install_agent_interactive(id, None).unwrap());
         }
+        scripts.push(REMOTE_RUNNER.to_string());
         for s in scripts {
             let out = Command::new("sh")
                 .arg("-n")
@@ -1530,6 +1747,117 @@ exit 0
             );
         }
         assert!(script_install_agent("agy", None).is_err());
+        assert!(script_install_agent_interactive("agy", None).is_err());
+    }
+
+    #[test]
+    fn interactive_installer_scripts_use_tty_variant_and_args_force_remote_tty() {
+        let pi = script_install_agent_interactive("pi", Some(7897)).unwrap();
+        assert!(
+            pi.contains("rs_install_from_url_tty https://pi.dev/install.sh sh"),
+            "{pi}"
+        );
+        assert!(pi.contains("rs_install_from_url_tty() {"), "{pi}");
+        let call_line = pi
+            .lines()
+            .find(|l| l.contains("https://pi.dev/install.sh"))
+            .unwrap();
+        assert!(!call_line.contains("</dev/null"), "{call_line}");
+        assert!(!call_line.contains("CI=1"), "{call_line}");
+        let claude = script_install_agent_interactive("claude", None).unwrap();
+        assert!(
+            claude.contains("rs_install_from_url_tty https://claude.ai/install.sh bash"),
+            "{claude}"
+        );
+        let codex = script_install_agent_interactive("codex", None).unwrap();
+        assert!(
+            codex.contains(
+                "rs_install_from_url_tty https://chatgpt.com/codex/install.sh sh CODEX_NON_INTERACTIVE=1"
+            ),
+            "{codex}"
+        );
+
+        let opts = SshOpts {
+            ssh: "ssh".into(),
+            connect_timeout: 2,
+            probe_timeout: 2,
+            debug: false,
+            control_path: None,
+            gpu: false,
+            procs: false,
+            mem: false,
+        };
+        let args = interactive_install_args(&opts, "alpha", "echo 'hi there'\nexit 0\n");
+        assert_eq!(args[args.len() - 2], "alpha");
+        assert!(args.contains(&"-t".to_string()), "{args:?}");
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "-o" && w[1] == "RequestTTY=no"),
+            "{args:?}"
+        );
+        // The remote command quoting round-trips through a shell.
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .output()
+            .expect("sh -c");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi there\n");
+    }
+
+    #[test]
+    fn installer_failure_detail_survives_a_failed_direct_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = unique_base("installer-detail");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_curl = bin.join("curl");
+        std::fs::write(
+            &fake_curl,
+            r#"#!/bin/sh
+case " $* " in *" --proxy "*) ;; *) exit 22 ;; esac
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] || exit 3
+printf 'payload' > "$out"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_bash = bin.join("bash");
+        std::fs::write(
+            &fake_bash,
+            "#!/bin/sh\necho 'No terminal detected; install Node.js 22.19.0 or newer and npm' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = format!(
+            "{}\nrs_install_from_url https://example.test/install.sh bash\n",
+            prelude(Some(7897))
+        );
+        let (rc, out, err) = run_shell_with_env(
+            &script,
+            &base,
+            &[
+                ("PATH", &format!("{}:/usr/bin:/bin", bin.display())),
+                ("TMPDIR", base.to_str().unwrap()),
+            ],
+        );
+        assert_ne!(rc, 0, "out={out}\nerr={err}");
+        let all = format!("{out}\n{err}");
+        assert!(all.contains("retrying directly"), "{all}");
+        assert!(
+            all.contains("installer failed: No terminal detected"),
+            "installer output must not be hidden by the failed direct download: {all}"
+        );
+        assert!(all.contains("direct download also failed"), "{all}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1554,12 +1882,54 @@ exit 0
             !magpie.contains("rs-magpie-install.$$"),
             "predictable temp fallback removed: {magpie}"
         );
-        for id in ["claude", "codex"] {
+        assert!(p.contains("rs_install_from_url() {"), "{p}");
+        assert!(p.contains("CI=1 TERM=dumb NO_COLOR=1"), "{p}");
+        assert!(p.contains("</dev/null"), "{p}");
+        for id in ["claude", "codex", "pi"] {
             let s = script_install_agent(id, Some(7897)).unwrap();
             assert!(s.contains("rs_tmpfile ||"), "{id}: {s}");
             assert!(s.contains("--proto '=https' --tlsv1.2"), "{id}: {s}");
             assert!(!s.contains("mktemp 2>/dev/null ||"), "{id}: {s}");
         }
+    }
+
+    #[test]
+    fn install_agents_use_official_curl_installers_noninteractively() {
+        let claude = script_install_agent("claude", Some(7897)).unwrap();
+        assert!(
+            claude.contains("rs_install_from_url https://claude.ai/install.sh bash"),
+            "{claude}"
+        );
+        let pi = script_install_agent("pi", None).unwrap();
+        assert!(
+            pi.contains("rs_install_from_url https://pi.dev/install.sh sh"),
+            "{pi}"
+        );
+        for old in [
+            "@earendil-works/pi-coding-agent",
+            "bun add",
+            "yarn global add",
+            "pnpm add",
+            "npm install -g",
+        ] {
+            assert!(
+                !pi.contains(old),
+                "Pi must use the official installer, not {old}: {pi}"
+            );
+        }
+        let codex = script_install_agent("codex", Some(7897)).unwrap();
+        assert!(
+            codex.contains("rs_install_from_url https://chatgpt.com/codex/install.sh sh CODEX_NON_INTERACTIVE=1"),
+            "{codex}"
+        );
+        assert!(codex.contains("HOMEBREW_NO_AUTO_UPDATE=1"), "{codex}");
+        assert!(codex.contains("--cask codex </dev/null"), "{codex}");
+        assert!(
+            script_install_agent("pi", None)
+                .unwrap()
+                .contains("rs_tmpfile ||"),
+            "Pi installer download must use the private temp file helper"
+        );
     }
 
     #[test]
@@ -1860,6 +2230,78 @@ exit 0
         assert_eq!(log.trim(), "claude mac/auto/x", "{log}");
         for untouched in ["codex", "agy", "OpenCode", "Pi"] {
             assert!(!log.contains(untouched), "{untouched} was wired: {log}");
+        }
+    }
+
+    #[test]
+    fn apply_installs_and_wires_only_checked_agents_even_after_failed_installs() {
+        let detections = "AL\t  Codex   native-codex-model  ·  ~/.codex/config.toml\n\
+             AL\t  Antigravity CLI   —  ·  ~/.gemini/antigravity-cli/settings.json\n";
+        let mut probe = sample_probe(detections);
+        for row in &mut probe.agents {
+            match row.id.as_str() {
+                "claude" | "pi" => {
+                    row.installed = false;
+                    row.cli_missing = false;
+                    row.model = None;
+                }
+                "codex" | "agy" => row.installed = true,
+                _ => {}
+            }
+        }
+        assert!(probe.agent("claude").is_some_and(|r| !r.installed));
+        assert!(probe.agent("pi").is_some_and(|r| !r.installed));
+        assert!(probe.agent("codex").is_some_and(|r| r.installed));
+        assert!(probe.agent("agy").is_some_and(|r| r.installed));
+
+        let (home, bin) = fake_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let curl_log = base.join("curl.log");
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 22\n",
+                shell_quote(&curl_log.display().to_string())
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exec = LocalExec {
+            home,
+            bin,
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let fresh_probe = probe.clone();
+        let fresh = || Some(fresh_probe.clone());
+        let report = apply_remote(
+            &exec,
+            "h",
+            34250,
+            Some(7897),
+            &probe,
+            &["claude".to_string(), "pi".to_string()],
+            &HashMap::new(),
+            None,
+            Some(&fresh),
+            &|_| {},
+        );
+        assert!(!report.ok(), "{}", report.plain_text());
+        let text = report.plain_text();
+        assert!(text.contains("Install Claude Code"), "{text}");
+        assert!(text.contains("Install Pi"), "{text}");
+        assert!(!text.contains("Wire "), "{text}");
+        let log = std::fs::read_to_string(base.join("magpie.log")).unwrap_or_default();
+        for line in log.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            assert!(
+                !matches!(first, "claude" | "pi" | "codex" | "agy"),
+                "unexpected agent wiring/command: {line}"
+            );
         }
     }
 
@@ -2421,6 +2863,38 @@ printf 'payload' > "$out"
     }
 
     #[test]
+    fn magpie_tui_handoff_uses_valid_tty_args_without_dangling_option() {
+        let opts = SshOpts {
+            ssh: "/usr/bin/ssh".into(),
+            connect_timeout: 4,
+            probe_timeout: 10,
+            debug: false,
+            control_path: Some(std::path::PathBuf::from("/tmp/rs/%C")),
+            gpu: false,
+            procs: false,
+            mem: false,
+        };
+        let args = magpie_tui_args(&opts, "h", Some("/home/u/.local/bin/magpie"), Some(7897));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(args.contains(&"-t"), "{args:?}");
+        assert!(!args.contains(&"RequestTTY=no"), "{args:?}");
+        for pair in args.windows(2) {
+            if pair[0] == "-o" {
+                assert!(pair[1].contains('='), "dangling -o in {args:?}");
+            }
+        }
+        let t_pos = args.iter().position(|a| *a == "-t").unwrap();
+        let alias_pos = args.iter().position(|a| *a == "h").unwrap();
+        assert!(t_pos < alias_pos, "{args:?}");
+        assert_eq!(alias_pos, args.len() - 2, "{args:?}");
+        let remote = args.last().unwrap();
+        assert!(
+            remote.contains("magpie") && remote.contains("tui"),
+            "{remote}"
+        );
+    }
+
+    #[test]
     fn tui_remote_command_sets_or_clears_proxy_env() {
         let direct = tui_remote_command(Some("/home/u/.local/bin/magpie"), None);
         assert!(
@@ -2869,7 +3343,7 @@ exit 0
             cancel: Some(pre),
         };
         let res = exec.run_script("h", "echo hi", None, Duration::from_secs(5));
-        assert_eq!(res, Err("cancelled by Ctrl-C".to_string()));
+        assert_eq!(res, Err("cancelled by Ctrl-X".to_string()));
         assert!(!marker.exists(), "pre-cancelled script must not start");
 
         // Cancel while the child is running: it is killed promptly and the
@@ -2896,7 +3370,7 @@ exit 0
         let res = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("cancelled ssh child returned promptly");
-        assert_eq!(res, Err("cancelled by Ctrl-C".to_string()));
+        assert_eq!(res, Err("cancelled by Ctrl-X".to_string()));
         let _ = std::fs::remove_file(&marker);
         let exec = SshExec {
             opts: &opts,
@@ -2904,11 +3378,178 @@ exit 0
         };
         assert_eq!(
             exec.run_script("h", "echo next", None, Duration::from_secs(5)),
-            Err("cancelled by Ctrl-C".to_string())
+            Err("cancelled by Ctrl-X".to_string())
         );
         assert!(
             !marker.exists(),
             "later scripts must not start after cancel"
         );
+    }
+    fn local_ssh_opts(base: &std::path::Path) -> (SshOpts, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = base.join("ssh");
+        let log = base.join("ssh-args.log");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {log}\nfor last in \"$@\"; do :; done\nexec sh -c \"$last\"\n",
+            log = shell_quote(&log.display().to_string())
+        );
+        std::fs::write(&fake, body).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = SshOpts {
+            ssh: fake.display().to_string(),
+            connect_timeout: 1,
+            probe_timeout: 1,
+            debug: false,
+            control_path: None,
+            gpu: false,
+            procs: false,
+            mem: false,
+        };
+        (opts, log)
+    }
+
+    fn wait_pid_gone(pid: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let alive = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -0 {pid} 2>/dev/null"))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn remote_runner_executes_scripts_and_pipes_secret_without_argv() {
+        let base = unique_base("runner-ok");
+        std::fs::create_dir_all(&base).unwrap();
+        let (opts, log) = local_ssh_opts(&base);
+        let exec = SshExec {
+            opts: &opts,
+            cancel: None,
+        };
+        let ok = exec
+            .run_script(
+                "h",
+                "printf 'RS:\\thello\\n'\n",
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(ok.success(), "{ok:?}");
+        assert!(ok.stdout.contains("RS:\thello"), "{ok:?}");
+        // A script without a trailing newline is still delivered completely.
+        let ok2 = exec
+            .run_script(
+                "h",
+                "printf 'RS:\\tno-newline\\n'",
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(ok2.success(), "{ok2:?}");
+        assert!(ok2.stdout.contains("RS:\tno-newline"), "{ok2:?}");
+
+        let secret = "sk-test-secret-123";
+        let script = "rs_key=$(cat)\nprintf 'RS:\\tkeylen=%s\\n' \"${#rs_key}\"\n";
+        let ok3 = exec
+            .run_script("h", script, Some(secret), Duration::from_secs(5))
+            .unwrap();
+        assert!(ok3.success(), "{ok3:?}");
+        assert!(ok3.stdout.contains("RS:\tkeylen=18"), "{ok3:?}");
+        assert!(
+            !ok3.stdout.contains(secret),
+            "secret leaked to output: {ok3:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !logged.contains(secret),
+            "secret must stay off ssh argv: {logged}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_runner_times_out_and_kills_process_group() {
+        let base = unique_base("runner-timeout");
+        std::fs::create_dir_all(&base).unwrap();
+        let (opts, _log) = local_ssh_opts(&base);
+        let pidfile = base.join("child.pid");
+        let script = format!(
+            "sleep 20 & echo $! > {}\nwait\n",
+            shell_quote(&pidfile.display().to_string())
+        );
+        let exec = SshExec {
+            opts: &opts,
+            cancel: None,
+        };
+        let started = Instant::now();
+        let res = exec
+            .run_script("h", &script, None, Duration::from_secs(6))
+            .expect("runner should return a timeout result");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        assert!(!res.success());
+        let combined = format!("{}\n{}", res.stdout, res.stderr);
+        assert!(combined.contains("RS:\ttimed out after 6s"), "{combined}");
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(wait_pid_gone(&pid), "sleep child {pid} survived timeout");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_runner_cancel_kills_remote_process_group() {
+        let base = unique_base("runner-cancel");
+        std::fs::create_dir_all(&base).unwrap();
+        let (opts, _log) = local_ssh_opts(&base);
+        let pidfile = base.join("child.pid");
+        let script = format!(
+            "sleep 20 & echo $! > {}\nwait\n",
+            shell_quote(&pidfile.display().to_string())
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
+        let opts_thread = opts.clone();
+        let pidfile_thread = pidfile.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let exec = SshExec {
+                opts: &opts_thread,
+                cancel: Some(cancel_thread),
+            };
+            let res = exec.run_script("h", &script, None, Duration::from_secs(20));
+            let _ = tx.send(res);
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !pidfile_thread.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pidfile_thread.exists(), "remote script did not start");
+        let pid = std::fs::read_to_string(&pidfile_thread)
+            .unwrap()
+            .trim()
+            .to_string();
+        cancel.store(true, Ordering::Relaxed);
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled script returned promptly");
+        assert_eq!(res, Err("cancelled by Ctrl-X".to_string()));
+        assert!(
+            wait_pid_gone(&pid),
+            "sleep child {pid} survived cancellation"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

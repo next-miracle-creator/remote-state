@@ -28,15 +28,25 @@ impl NetChannel {
     }
 
     /// Prefix between `ssh-` and the alias in the per-host wrapper filename.
+    /// Both channels spell out the channel so process listings are readable.
     pub fn wrapper_infix(self) -> &'static str {
         match self {
-            NetChannel::Proxy => "",
+            NetChannel::Proxy => "proxy-",
             NetChannel::Magpie => "magpie-",
         }
     }
 
     pub fn wrapper_filename(self, alias: &str) -> String {
         format!("ssh-{}{}", self.wrapper_infix(), alias)
+    }
+
+    /// Wrapper name used by releases before the proxy wrapper gained its
+    /// channel prefix. Only proxy had a legacy spelling.
+    pub fn legacy_wrapper_filename(self, alias: &str) -> Option<String> {
+        match self {
+            NetChannel::Proxy => Some(format!("ssh-{alias}")),
+            NetChannel::Magpie => None,
+        }
     }
 }
 
@@ -46,11 +56,21 @@ mod tests {
 
     #[test]
     fn channels_have_distinct_wrapper_names() {
-        assert_eq!(NetChannel::Proxy.wrapper_filename("gpu-a"), "ssh-gpu-a");
+        assert_eq!(
+            NetChannel::Proxy.wrapper_filename("gpu-a"),
+            "ssh-proxy-gpu-a"
+        );
         assert_eq!(
             NetChannel::Magpie.wrapper_filename("gpu-a"),
             "ssh-magpie-gpu-a"
         );
+        assert_eq!(
+            NetChannel::Proxy
+                .legacy_wrapper_filename("gpu-a")
+                .as_deref(),
+            Some("ssh-gpu-a")
+        );
+        assert_eq!(NetChannel::Magpie.legacy_wrapper_filename("gpu-a"), None);
         assert_eq!(NetChannel::ALL.len(), 2);
     }
 }

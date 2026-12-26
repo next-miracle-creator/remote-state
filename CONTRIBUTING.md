@@ -1,9 +1,10 @@
 # Contributing
 
 Thanks for improving `remote-state`. The tool is intentionally small: a
-single binary, no agent, no daemon, no private host list, read-only by default
-and guarded writes only through explicit interactive confirmation. Changes
-that keep that shape are easiest to accept.
+single binary, no remote agent, no private host list, read-only by default and
+guarded writes only through explicit interactive confirmation or the explicit
+`reconcile` command / opt-in Mac LaunchAgent. Changes that keep that shape are
+easiest to accept.
 
 ## Development
 
@@ -49,12 +50,13 @@ requests as well as code.
 In scope: new read-only facts the probe can collect in one round trip, better
 availability ranking, layout/width handling, machine-readable output,
 portability of the local binary, and guarded interactive actions that require
-explicit confirmation and never use `sudo`.
+explicit confirmation and never use `sudo`, plus the explicit `reconcile`
+convergence pass and its opt-in local Mac LaunchAgent.
 
-Out of scope: background agents or daemons installed on remote hosts, a
-bespoke config file for host membership, unconfirmed or automatic remote
-writes, job submission or scheduling, quota enforcement, `du` scans, and
-long-term metric storage.
+Out of scope: agents or daemons installed on remote hosts, a bespoke config
+file for host membership, unconfirmed or automatic remote writes, job
+submission or scheduling, quota enforcement, `du` scans, and long-term metric
+storage.
 
 ## Security
 

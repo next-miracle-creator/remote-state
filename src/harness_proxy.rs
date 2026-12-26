@@ -1054,6 +1054,7 @@ pub fn script_codex_daemon_restart() -> String {
 
 // ------------------------------------------------------------------- runner
 
+const T_PROBE: Duration = Duration::from_secs(30);
 const T_PROXY: Duration = Duration::from_secs(30);
 const T_DAEMON: Duration = Duration::from_secs(45);
 
@@ -1206,11 +1207,184 @@ pub fn apply_remote(
         progress,
     );
     AgentReport {
+        retry_installs: Vec::new(),
         title: format!("Harness proxy · {alias}"),
         steps: r.steps,
         manual: Vec::new(),
         notes: r.notes,
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySync {
+    /// Harness ids whose managed proxy file was rewritten to the new port.
+    pub updated: Vec<String>,
+    /// Harness ids/operations that failed and therefore remain stale.
+    pub failed: Vec<String>,
+}
+
+fn canonical_port_in(value: &str, old_ports: &[u16]) -> bool {
+    loopback_http_port(value).is_some_and(|p| old_ports.contains(&p))
+}
+
+fn managed_no_proxy(no: Option<&str>) -> bool {
+    no.is_none_or(|v| v == NO_PROXY_CANON)
+}
+
+/// Harness ids whose existing proxy values are safe to port forward after a
+/// tunnel port change. Only canonical loopback values written by this tool
+/// are updated; custom values or custom NO_PROXY lists are left untouched.
+fn sync_targets(probe: &HarnessProxyProbe, old_ports: &[u16]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let codex_ok = match (probe.codex_http.as_deref(), probe.codex_https.as_deref()) {
+        (Some(h), Some(s)) => {
+            canonical_port_in(h, old_ports)
+                && canonical_port_in(s, old_ports)
+                && loopback_http_port(h) == loopback_http_port(s)
+                && managed_no_proxy(probe.codex_no.as_deref())
+        }
+        _ => false,
+    };
+    if codex_ok {
+        out.push("codex");
+    }
+
+    let keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+    let present: Vec<&String> = keys
+        .iter()
+        .filter_map(|k| probe.claude_env.get(*k))
+        .collect();
+    let ports: Vec<u16> = present
+        .iter()
+        .filter_map(|v| loopback_http_port(v))
+        .collect();
+    let no_proxy_ok = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .all(|k| managed_no_proxy(probe.claude_env.get(*k).map(String::as_str)));
+    if !present.is_empty()
+        && ports.len() == present.len()
+        && present.iter().all(|v| canonical_port_in(v, old_ports))
+        && ports.iter().all(|p| Some(*p) == ports.first().copied())
+        && no_proxy_ok
+    {
+        out.push("claude");
+    }
+    out
+}
+
+/// After a proxy tunnel changes port, update only harness proxy files that
+/// already carried a canonical loopback proxy URL for one of the old ports.
+/// Custom values, unconfigured harnesses and conflicts are left untouched.
+/// `agy` reads proxy.env dynamically through its wrapper, so it needs no file
+/// rewrite.
+pub fn sync_after_port_change(
+    alias: &str,
+    opts: &crate::probe::SshOpts,
+    old_ports: &[u16],
+    new_port: u16,
+    proxy_env_rel: &str,
+) -> ProxySync {
+    let mut out = ProxySync::default();
+    if old_ports.is_empty() || old_ports.contains(&new_port) {
+        return out;
+    }
+    let rel = safe_env_rel(proxy_env_rel);
+    let probe_text =
+        match crate::proxy::run_ssh_script(alias, opts, "sh -s", &probe_script(rel), T_PROBE) {
+            Ok(text) => text,
+            Err(e) => {
+                out.failed.push(format!("probe: {e}"));
+                return out;
+            }
+        };
+    let probe = parse_probe(&probe_text);
+    for label in sync_targets(&probe, old_ports) {
+        let script = match label {
+            "codex" => script_codex_set(new_port),
+            "claude" => script_claude_set(new_port),
+            _ => continue,
+        };
+        match crate::proxy::run_ssh_script(alias, opts, "sh -s", &script, T_PROXY) {
+            Ok(_) => {
+                out.updated.push(label.to_string());
+                if label == "codex" {
+                    // A running app-server daemon keeps the old env; the
+                    // restart script is a no-op when it is not active.
+                    let _ = crate::proxy::run_ssh_script(
+                        alias,
+                        opts,
+                        "sh -s",
+                        &script_codex_daemon_restart(),
+                        T_DAEMON,
+                    );
+                }
+            }
+            Err(e) => out.failed.push(format!("{label}: {e}")),
+        }
+    }
+    out
+}
+
+const STALE_REFS_SCRIPT: &str = r#"LC_ALL=C
+export LC_ALL
+HOME_DIR=${HOME:-}
+[ -n "$HOME_DIR" ] || exit 0
+for p in \
+  "$HOME_DIR/.codex/.env" \
+  "$HOME_DIR/.codex/config.toml" \
+  "$HOME_DIR/.claude/settings.json" \
+  "$HOME_DIR/.vscode-server/data/Machine/settings.json" \
+  "$HOME_DIR/.vscode-server/data/User/settings.json" \
+  "$HOME_DIR/.vscode-server-insiders/data/Machine/settings.json" \
+  "$HOME_DIR/.vscode-server-insiders/data/User/settings.json" \
+  "$HOME_DIR/.config/Code/User/settings.json"
+do
+  [ -f "$p" ] && [ -r "$p" ] || continue
+  case "$p" in
+    "$HOME_DIR"/*) shown="~/${p#"$HOME_DIR"/}" ;;
+    *) shown="$p" ;;
+  esac
+  if grep -Eq "$RS_STALE_REF_RE" "$p" 2>/dev/null; then
+    printf 'REF\t%s\n' "$shown"
+  fi
+done
+printf 'D\trefs\n'
+"#;
+
+fn parse_stale_refs(text: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.first() == Some(&"REF") && f.len() >= 2 {
+            let p = f[1].trim();
+            if !p.is_empty() && !refs.iter().any(|x| x == p) {
+                refs.push(p.to_string());
+            }
+        }
+    }
+    refs
+}
+
+/// Read-only audit of config files that still mention an old proxy port.
+/// Orca profiles live in Orca/desktop state and are intentionally out of
+/// scope; the caller reports those generically as needing refresh/reconnect.
+pub fn stale_proxy_config_refs(
+    alias: &str,
+    opts: &crate::probe::SshOpts,
+    old_ports: &[u16],
+) -> Vec<String> {
+    if old_ports.is_empty() {
+        return Vec::new();
+    }
+    let ports: Vec<String> = old_ports.iter().map(|p| p.to_string()).collect();
+    let regex = format!("127\\.0\\.0\\.1:({})([^0-9]|$)", ports.join("|"));
+    let cmd = format!("RS_STALE_REF_RE={} sh -s", shell_quote(&regex));
+    let timeout = Duration::from_secs(opts.probe_timeout.max(20));
+    let Ok(out) = crate::proxy::run_ssh_script(alias, opts, &cmd, STALE_REFS_SCRIPT, timeout)
+    else {
+        return Vec::new();
+    };
+    parse_stale_refs(&out)
 }
 
 #[cfg(test)]
@@ -1555,5 +1729,72 @@ mod tests {
         assert_eq!(loopback_http_port("http://127.0.0.1:27890"), Some(27890));
         assert_eq!(loopback_http_port("http://localhost:27890"), None);
         assert_eq!(loopback_http_port("socks5h://127.0.0.1:27890"), None);
+    }
+    #[test]
+    fn port_sync_selects_only_canonical_managed_harnesses() {
+        let mut probe = HarnessProxyProbe {
+            codex_http: Some("http://127.0.0.1:27890".into()),
+            codex_https: Some("http://127.0.0.1:27890".into()),
+            codex_no: Some(NO_PROXY_CANON.into()),
+            ..Default::default()
+        };
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            probe
+                .claude_env
+                .insert(k.into(), "http://127.0.0.1:27890".into());
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            probe.claude_env.insert(k.into(), NO_PROXY_CANON.into());
+        }
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["codex", "claude"]);
+        assert!(sync_targets(&probe, &[27891]).is_empty());
+
+        // A custom NO_PROXY value means the file is not wholly managed and
+        // must not be rewritten to the new port automatically.
+        probe.codex_no = Some("localhost,internal.example".into());
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["claude"]);
+        probe.codex_no = None;
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["codex", "claude"]);
+
+        probe
+            .claude_env
+            .insert("no_proxy".into(), "localhost".into());
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["codex"]);
+        probe
+            .claude_env
+            .insert("no_proxy".into(), NO_PROXY_CANON.into());
+
+        // Unpaired or custom proxy values are left alone too.
+        probe.codex_https = Some("http://127.0.0.1:27891".into());
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["claude"]);
+        probe.codex_https = Some("http://127.0.0.1:27890".into());
+        probe
+            .claude_env
+            .insert("HTTPS_PROXY".into(), "http://proxy.example:3128".into());
+        assert_eq!(sync_targets(&probe, &[27890]), vec!["codex"]);
+    }
+
+    #[test]
+    fn stale_ref_script_is_valid_and_parser_keeps_unique_paths() {
+        let out = Command::new("sh")
+            .args(["-n", "-c", STALE_REFS_SCRIPT])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_stale_refs(
+            "REF\t~/.codex/config.toml\nREF\t~/.codex/config.toml\nREF\t~/.vscode-server/data/Machine/settings.json\nD\trefs\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "~/.codex/config.toml".to_string(),
+                "~/.vscode-server/data/Machine/settings.json".to_string()
+            ]
+        );
+        assert!(parse_stale_refs("D\trefs\n").is_empty());
     }
 }

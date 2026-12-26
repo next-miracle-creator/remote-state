@@ -13,9 +13,6 @@ pub enum View {
     All,
     Gpu,
     Data,
-    /// Cross-host ranking of individual cards by free VRAM. This is the
-    /// "where can I start a job right now?" view, not a host overview.
-    Free,
     /// Local reverse-SSH proxy services and end-to-end proxy reachability.
     Net,
     /// Magpie and coding-agent status on each host, with per-host Apply.
@@ -28,7 +25,6 @@ impl View {
             "all" => Some(View::All),
             "gpu" => Some(View::Gpu),
             "data" => Some(View::Data),
-            "free" | "avail" | "available" => Some(View::Free),
             "net" | "network" | "proxy" => Some(View::Net),
             "agent" | "agents" => Some(View::Agent),
             _ => None,
@@ -92,6 +88,10 @@ pub struct Proc {
     pub container_id: String,
     /// Container name when Docker exposes it, else "-".
     pub container: String,
+    /// Seconds this process has been running, or -1 when the probe could not
+    /// read its start time. Used only to break equal-memory ties in the
+    /// container rollup: longer-running work is the more stable occupant.
+    pub runtime_secs: i64,
 }
 
 impl Proc {
@@ -111,7 +111,8 @@ impl Proc {
         }
     }
 
-    /// A self-describing owner label for the compact per-card line.
+    /// Self-describing owner label used by tests and the compact row helpers.
+    #[cfg(test)]
     pub fn owner_label(&self) -> String {
         if self.container != "-" && !self.container.is_empty() {
             format!("container {}", self.container)
@@ -142,6 +143,239 @@ impl Fs {
     }
 }
 
+// ---------------------------------------------------------------- probe status
+
+/// One independently-collectable part of a host snapshot. Display and
+/// derivation must read this, never infer it from a warning string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Domain {
+    System,
+    Gpu,
+    Processes,
+    Storage,
+    Transport,
+}
+
+impl Domain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Domain::System => "system",
+            Domain::Gpu => "gpu",
+            Domain::Processes => "processes",
+            Domain::Storage => "storage",
+            Domain::Transport => "transport",
+        }
+    }
+}
+
+/// State of one collected domain in the current snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DomainState {
+    /// The request completed and the returned set is complete (an empty set is
+    /// a valid fact: zero GPUs, zero mounts).
+    Ok,
+    /// Some data arrived, but the domain was not fully collected.
+    Partial,
+    /// The host does not have this capability (for example no `nvidia-smi`).
+    Unsupported,
+    /// This view/request did not ask for the domain.
+    Skipped,
+    /// No trustworthy current result: transport timeout, tool error, parse
+    /// failure, or the section never closed.
+    #[default]
+    Unknown,
+}
+
+impl DomainState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DomainState::Ok => "ok",
+            DomainState::Partial => "partial",
+            DomainState::Unsupported => "unsupported",
+            DomainState::Skipped => "skipped",
+            DomainState::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_ok(self) -> bool {
+        self == DomainState::Ok
+    }
+
+    pub fn has_data(self) -> bool {
+        matches!(self, DomainState::Ok | DomainState::Partial)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarningKind {
+    Timeout,
+    Partial,
+    Error,
+    Unsupported,
+    Other,
+}
+
+impl WarningKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarningKind::Timeout => "timeout",
+            WarningKind::Partial => "partial",
+            WarningKind::Error => "error",
+            WarningKind::Unsupported => "unsupported",
+            WarningKind::Other => "warning",
+        }
+    }
+}
+
+/// Structured non-fatal probe problem. `domain` decides where it belongs and
+/// `target` names the precise object (a mount, a tool) when there is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeWarning {
+    pub domain: Domain,
+    pub kind: WarningKind,
+    pub target: Option<String>,
+    pub message: String,
+}
+
+impl ProbeWarning {
+    pub fn new(domain: Domain, kind: WarningKind, message: impl Into<String>) -> Self {
+        Self {
+            domain,
+            kind,
+            target: None,
+            message: message.into(),
+        }
+    }
+
+    /// Human-readable one-line form. It is generated from structured fields;
+    /// no logic ever parses it back.
+    pub fn text(&self) -> String {
+        format!("{}: {}", self.domain.as_str(), self.message)
+    }
+}
+
+/// Per-domain state and warnings for the current online snapshot.
+#[derive(Clone, Debug)]
+pub struct ProbeStatus {
+    pub system: DomainState,
+    pub gpu: DomainState,
+    pub processes: DomainState,
+    pub storage: DomainState,
+    pub warnings: Vec<ProbeWarning>,
+}
+
+impl Default for ProbeStatus {
+    fn default() -> Self {
+        Self {
+            system: DomainState::Unknown,
+            gpu: DomainState::Unknown,
+            processes: DomainState::Unknown,
+            storage: DomainState::Unknown,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl ProbeStatus {
+    /// True when every domain has a definite result. `Skipped` and
+    /// `Unsupported` are complete answers; `Unknown`/`Partial` are not.
+    /// Warnings do not make a snapshot incomplete: a mount that timed out is
+    /// still a known storage domain with a partial warning.
+    pub fn complete(&self) -> bool {
+        let ok = |s: DomainState| {
+            matches!(
+                s,
+                DomainState::Ok | DomainState::Skipped | DomainState::Unsupported
+            )
+        };
+        ok(self.system) && ok(self.gpu) && ok(self.processes) && ok(self.storage)
+    }
+
+    pub fn warning_texts(&self) -> Vec<String> {
+        self.warnings.iter().map(ProbeWarning::text).collect()
+    }
+}
+
+/// One container (or one standalone process) on a single GPU. The renderer
+/// shows at most two of these per card; capacity/derivation never depends on
+/// attribution, so an unavailable Docker name only removes detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcGroup {
+    pub key: String,
+    pub label: String,
+    pub mem: i64,
+    pub pid: Option<i64>,
+    pub processes: usize,
+    pub runtime_secs: i64,
+}
+
+impl ProcGroup {
+    pub fn owner_label(&self) -> String {
+        if self.processes > 1 {
+            format!("{} ({} procs)", self.label, self.processes)
+        } else {
+            self.label.clone()
+        }
+    }
+}
+
+/// Roll compute processes up by container. Processes without a container id
+/// are individual groups. `floor` drops noise such as Xorg. Sorting is by
+/// memory, then longer runtime, then a stable label so equal-memory rows do
+/// not flicker between refreshes.
+pub fn proc_groups(procs: &[Proc], gpu: i64, floor: i64) -> Vec<ProcGroup> {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<String, ProcGroup> = BTreeMap::new();
+    for p in procs.iter().filter(|p| p.gpu == gpu && p.mem >= floor) {
+        let (key, label) = if !p.container_id.is_empty() && p.container_id != "-" {
+            let id = &p.container_id;
+            let short = &id[..id.len().min(12)];
+            let label = if !p.container.is_empty() && p.container != "-" {
+                format!("container {}", p.container)
+            } else {
+                format!("container {short}")
+            };
+            (format!("c:{id}"), label)
+        } else if !p.container.is_empty() && p.container != "-" {
+            (
+                format!("c:{}", p.container),
+                format!("container {}", p.container),
+            )
+        } else if !p.user.is_empty() && p.user != "-" {
+            (format!("p:{}", p.pid), format!("user {}", p.user))
+        } else {
+            (format!("p:{}", p.pid), format!("pid {}", p.pid))
+        };
+        groups
+            .entry(key.clone())
+            .and_modify(|g| {
+                g.mem += p.mem;
+                g.processes += 1;
+                g.runtime_secs = g.runtime_secs.max(p.runtime_secs);
+                if g.pid.is_some() && g.pid != Some(p.pid) {
+                    g.pid = None;
+                }
+            })
+            .or_insert(ProcGroup {
+                key,
+                label,
+                mem: p.mem,
+                pid: Some(p.pid),
+                processes: 1,
+                runtime_secs: p.runtime_secs.max(0),
+            });
+    }
+    let mut out: Vec<ProcGroup> = groups.into_values().collect();
+    out.sort_by(|a, b| {
+        b.mem
+            .cmp(&a.mem)
+            .then_with(|| b.runtime_secs.cmp(&a.runtime_secs))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Host {
     pub alias: String,
@@ -152,10 +386,15 @@ pub struct Host {
     pub gpus: Vec<Gpu>,
     pub procs: Vec<Proc>,
     pub fs: Vec<Fs>,
-    /// Wall time of the last successful probe, for the stale-sample marker.
+    /// Wall time of the last successful probe, for the sample-age marker only.
+    /// Missing domains are never backfilled from an earlier sample.
     pub sampled_at: Option<Instant>,
     /// Duration of the last probe, in milliseconds.
     pub probe_ms: u64,
+    /// Per-domain state and structured warnings for this snapshot. Every view
+    /// and derived count reads this; nothing infers a domain state from
+    /// warning text or a single global flag.
+    pub probe: ProbeStatus,
     /// Optional local labels for the paths that matter on this host.
     pub layout: Option<HostLayout>,
     /// Local reverse-proxy service and its last read-only reachability check.
@@ -179,6 +418,7 @@ impl Host {
             fs: Vec::new(),
             sampled_at: None,
             probe_ms: 0,
+            probe: ProbeStatus::default(),
             layout: None,
             proxy: None,
             magpie: None,
@@ -191,6 +431,9 @@ impl Host {
         self.alias.clone()
     }
 
+    /// Mark the host unreachable. No historical value from a previous sample is
+    /// kept: an offline host displays only that it is offline. Local service
+    /// states (proxy/magpie) are not remote facts and are left alone.
     pub fn mark_offline(&mut self, err: String) {
         self.online = false;
         self.tried = true;
@@ -198,7 +441,29 @@ impl Host {
         self.info = None;
         self.gpus.clear();
         self.procs.clear();
+        self.fs.clear();
+        self.agent = None;
         self.sampled_at = None;
+        self.probe = ProbeStatus::default();
+    }
+
+    /// A GPU capacity judgment may only be made when the GPU domain answered
+    /// completely. Unrelated failures (storage, Docker, proxy) never make
+    /// GPU capacity unknown, and an empty GPU list that is `Ok` is a real fact.
+    pub fn gpu_capacity_known(&self) -> bool {
+        self.online && self.probe.gpu.is_ok()
+    }
+
+    /// Number of GPUs that can take new work right now, by utilization only.
+    /// Memory fullness is a capacity fact, not part of "idle".
+    pub fn idle_gpus(&self) -> usize {
+        if !self.gpu_capacity_known() {
+            return 0;
+        }
+        self.gpus
+            .iter()
+            .filter(|g| headroom(g) == Headroom::Idle)
+            .count()
     }
 
     pub fn ram(&self) -> Option<(i64, i64, i64)> {
@@ -935,9 +1200,7 @@ mod tests {
 
     #[test]
     fn view_aliases() {
-        assert_eq!(View::parse("free"), Some(View::Free));
-        assert_eq!(View::parse("avail"), Some(View::Free));
-        assert_eq!(View::parse("available"), Some(View::Free));
+        assert_eq!(View::parse("free"), None);
         assert_eq!(View::parse("net"), Some(View::Net));
         assert_eq!(View::parse("network"), Some(View::Net));
         assert_eq!(View::parse("proxy"), Some(View::Net));

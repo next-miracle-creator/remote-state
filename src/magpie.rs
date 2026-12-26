@@ -265,7 +265,13 @@ impl MagpieState {
                     Reach::Timeout | Reach::Failed(_) => {
                         return match self.local.status {
                             LocalStatus::Missing => Health::Missing,
-                            LocalStatus::Stopped => Health::Stopped,
+                            LocalStatus::Stopped => {
+                                if self.local.crash_looping() {
+                                    Health::Fail
+                                } else {
+                                    Health::Stopped
+                                }
+                            }
                             LocalStatus::Running => Health::Fail,
                         };
                     }
@@ -275,7 +281,13 @@ impl MagpieState {
         }
         match self.local.status {
             LocalStatus::Missing => Health::Missing,
-            LocalStatus::Stopped => Health::Stopped,
+            LocalStatus::Stopped => {
+                if self.local.crash_looping() {
+                    Health::Fail
+                } else {
+                    Health::Stopped
+                }
+            }
             LocalStatus::Running => match &self.remote.last {
                 None => {
                     if has_warn {

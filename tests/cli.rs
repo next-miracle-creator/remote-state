@@ -211,7 +211,11 @@ fn check_uses_the_same_fit_predicate_and_exit_code() {
     // A total that exceeds one card's free VRAM is still short.
     let short = run(&dir, &ssh, &["--check", "--total=80G", "fake1"], None);
     assert_eq!(short.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&short.stdout).contains("best pool 48G"));
+    assert!(
+        String::from_utf8_lossy(&short.stdout).contains("total 80G on 0 host"),
+        "{}",
+        String::from_utf8_lossy(&short.stdout)
+    );
 
     let quiet = run(
         &dir,
@@ -407,7 +411,7 @@ fn net_view_uses_proxy_usability_and_checks_installed_services_including_stopped
         "{text}"
     );
     assert!(
-        text.contains("CHANNEL") && text.contains("SERVICE") && text.contains("REACH"),
+        text.contains("local running") && text.contains(" → ") && text.contains("remote env"),
         "{text}"
     );
     assert!(
@@ -424,8 +428,9 @@ fn net_view_uses_proxy_usability_and_checks_installed_services_including_stopped
         "{text}"
     );
     assert!(
-        text.lines()
-            .any(|l| l.contains("proxy ✓") && l.contains("stopped") && l.contains("ok 204 31ms")),
+        text.lines().any(|l| l.contains("proxy ✓")
+            && l.contains("off local stopped")
+            && l.contains("ok 204 31ms")),
         "{text}"
     );
     assert!(text.contains("net-none"), "{text}");
@@ -769,7 +774,7 @@ fn net_view_shows_both_channels_with_magpie_readiness_and_local_gateways() {
     // Each host appears once as a heading, with two channel cards below it:
     // proxy first, then magpie, with prominent channel names.
     assert!(
-        text.contains("CHANNEL") && text.contains("SERVICE") && text.contains("REMOTE"),
+        text.contains("local running") && text.contains(" → ") && text.contains("remote env"),
         "{text}"
     );
     for alias in ["net-ok", "mag-ok", "mag-warn", "mag-none"] {
@@ -802,7 +807,11 @@ fn net_view_shows_both_channels_with_magpie_readiness_and_local_gateways() {
             && l.contains("0.0.0.0:34250")),
         "{text}"
     );
-    assert!(text.contains("magpie –   none"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("magpie –") && l.contains("off local stopped")),
+        "{text}"
+    );
     assert!(text.contains("remote magpie is not running"), "{text}");
     assert!(
         text.contains("remote provider 'mac' is not configured"),
@@ -987,17 +996,16 @@ fn agent_view_once_shows_board_and_keeps_probe_isolated() {
     assert!(out.status.success(), "stderr: {:?}", out.stderr);
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(text.matches("lab-a").count(), 1, "{text}");
-    assert!(text.contains("✓ running 0.1.6896 serve"), "{text}");
-    assert!(text.contains("daemon ✓ active"), "{text}");
-    assert!(text.contains("link ✓ :34250 ok 200 12ms"), "{text}");
-    assert!(text.contains("mac ✓"), "{text}");
-    assert!(text.contains("2 models"), "{text}");
-    assert!(text.contains("key ✓ set"), "{text}");
-    assert!(text.contains("Claude ✓ mac/auto/demo-fast[1m]"), "{text}");
-    assert!(text.contains("Pi ! CLI missing"), "{text}");
-    assert!(text.contains("Codex ✓ demo-current"), "{text}");
-    assert!(text.contains("agy ✓"), "{text}");
-    assert!(text.contains("linger off"), "{text}");
+    // One-shot agent output is the fleet matrix.
+    for col in [
+        "HOST", "MAGPIE", "LINK", "GATEWAY", "AGENTS", "WARN", "CHECKED",
+    ] {
+        assert!(text.contains(col), "missing {col}:\n{text}");
+    }
+    assert!(text.contains("✓ run"), "{text}");
+    assert!(text.contains("✓ ok"), "{text}");
+    assert!(text.contains("✓ ready"), "{text}");
+    assert!(text.contains("3/4"), "{text}");
     assert!(
         !text.contains("sk-"),
         "key material must never be printed:\n{text}"
@@ -1046,9 +1054,9 @@ printf 'GB\t0\nGM\t0\t-\nGP\tunknown\t-\nAX\t-\nAR\t-\nAD\t0\tnone\t-\t0\nAI\t-\
     );
     assert!(out.status.success(), "stderr: {:?}", out.stderr);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("magpie – not installed"), "{text}");
-    assert!(text.contains("Claude –"), "{text}");
-    assert!(text.contains("agy –"), "{text}");
+    assert!(text.contains("plain-a"), "{text}");
+    assert!(text.contains("– none"), "{text}");
+    assert!(text.contains("0/4"), "{text}");
     // Missing provider is not flagged for a host without Magpie installed.
     assert!(!text.contains("provider 'mac'"), "{text}");
 
@@ -1072,8 +1080,8 @@ printf 'GB\t0\nGM\t0\t-\nGP\tunknown\t-\nAX\t-\nAR\t-\nAD\t0\tnone\t-\t0\nAI\t-\
     assert!(out.status.success(), "stderr: {:?}", out.stderr);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("ssh:"), "{text}");
-    assert!(!text.contains("magpie –"), "{text}");
-    assert!(!text.contains("link –"), "{text}");
+    assert!(text.contains("✗ ssh"), "{text}");
+    assert!(!text.contains("magpie – not installed"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1144,7 +1152,8 @@ fn agent_state_symlink_alias_works_end_to_end() {
     let out = cmd.output().expect("run agent-state");
     assert!(out.status.success(), "stderr: {:?}", out.stderr);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.starts_with("agent-state"), "{text}");
-    assert!(text.contains("magpie ✓ running"), "{text}");
+    assert!(text.contains("agent-state"), "{text}");
+    assert!(text.contains("✓ run"), "{text}");
+    assert!(text.contains("✓ ready"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }

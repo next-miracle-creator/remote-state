@@ -387,9 +387,16 @@ fn build_facts(h: &Host, cfg: &Config, probe: &AgentProbe) -> Facts {
 
 fn wrap_fields(indent: &str, fields: Vec<(&str, Vec<Seg>)>, width: usize) -> Vec<StyledLine> {
     let mut out: Vec<StyledLine> = Vec::new();
+    let label_w = fields
+        .iter()
+        .map(|(label, _)| format!("{label} ").width())
+        .max()
+        .unwrap_or(0);
     for (label, segs) in fields {
-        let label_text = format!("{label} ");
-        let label_w = label_text.width();
+        let label_text = format!(
+            "{label}{} ",
+            " ".repeat(label_w.saturating_sub(label.width() + 1))
+        );
         let budget = width.max(indent.width() + label_w + 8);
         let cont_prefix_w = indent.width() + label_w;
         let piece_w = budget.saturating_sub(cont_prefix_w).max(1);
@@ -421,14 +428,14 @@ fn wrap_fields(indent: &str, fields: Vec<(&str, Vec<Seg>)>, width: usize) -> Vec
     out
 }
 
-fn wrap_warning(text: &str, width: usize) -> Vec<StyledLine> {
+fn wrap_note(text: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
     let avail = width.saturating_sub(4).max(16);
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
     let mut words: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        for piece in split_seg(Seg::new(word, Tone::Yellow), avail) {
+        for piece in split_seg(Seg::new(word, tone), avail) {
             words.push(piece.text);
         }
     }
@@ -436,8 +443,8 @@ fn wrap_warning(text: &str, width: usize) -> Vec<StyledLine> {
         let w = word.width();
         if cur_w > 0 && cur_w + 1 + w > avail {
             let mut l = StyledLine::new();
-            l.push(Seg::new("  ! ", Tone::Yellow));
-            l.push(Seg::new(cur.clone(), Tone::Yellow));
+            l.push(Seg::new("  ! ", tone));
+            l.push(Seg::new(cur.clone(), tone));
             out.push(l);
             cur.clear();
             cur_w = 0;
@@ -451,11 +458,15 @@ fn wrap_warning(text: &str, width: usize) -> Vec<StyledLine> {
     }
     if !cur.is_empty() || out.is_empty() {
         let mut l = StyledLine::new();
-        l.push(Seg::new("  ! ", Tone::Yellow));
-        l.push(Seg::new(cur, Tone::Yellow));
+        l.push(Seg::new("  ! ", tone));
+        l.push(Seg::new(cur, tone));
         out.push(l);
     }
     out
+}
+
+fn wrap_warning(text: &str, width: usize) -> Vec<StyledLine> {
+    wrap_note(text, width, Tone::Yellow)
 }
 
 fn wrap_tokens(indent: &str, tokens: Vec<Vec<Seg>>, width: usize) -> Vec<StyledLine> {
@@ -515,35 +526,21 @@ fn wrap_tokens(indent: &str, tokens: Vec<Vec<Seg>>, width: usize) -> Vec<StyledL
     out
 }
 
-fn placeholder_lines(alias: &str, state: Option<&AgentState>, width: usize) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    let mut heading = StyledLine::new();
-    heading.push(Seg::new("▌ ", Tone::Accent));
-    heading.push(Seg::new(alias, Tone::Bold));
-    lines.push(heading);
-    let status = match state {
-        Some(st) if st.checking => "checking…".to_string(),
-        Some(st) if st.last.is_none() => "not checked yet (press r)".to_string(),
-        _ => "no agent data".to_string(),
-    };
-    lines.push(wrap_warning(&status, width).remove(0));
-    lines
-}
-
-/// Render one host's read-only board block. Empty when the host has no agent
-/// state and none was requested (not used in agent view).
-fn host_block(h: &Host, cfg: &Config, width: usize) -> Vec<StyledLine> {
+/// Facts lines for one host without its heading. Used by the expanded detail
+/// under a selected matrix row and by the standalone block helper.
+fn host_details(h: &Host, cfg: &Config, width: usize) -> Vec<StyledLine> {
     let Some(state) = &h.agent else {
-        return placeholder_lines(&h.label(), None, width);
+        return wrap_warning("not checked yet (press r)", width);
     };
     let Some(probe) = &state.last else {
-        return placeholder_lines(&h.label(), Some(state), width);
+        let status = if state.checking {
+            "checking…"
+        } else {
+            "not checked yet (press r)"
+        };
+        return wrap_warning(status, width);
     };
     let mut lines = Vec::new();
-    let mut heading = StyledLine::new();
-    heading.push(Seg::new("▌ ", Tone::Accent));
-    heading.push(Seg::new(h.label(), Tone::Bold));
-    lines.push(heading);
     if let Some(err) = &probe.ssh_error {
         let mut l = StyledLine::new();
         l.push(Seg::new("  ! ", Tone::Red));
@@ -573,7 +570,148 @@ fn host_block(h: &Host, cfg: &Config, width: usize) -> Vec<StyledLine> {
     lines
 }
 
-/// Read-only agent board with optional selected host highlight.
+struct MatrixCells {
+    magpie: (String, Tone),
+    link: (String, Tone),
+    gateway: (String, Tone),
+    agents: (String, Tone),
+    warn: (String, Tone),
+    checked: (String, Tone),
+}
+
+fn short_checked(state: Option<&AgentState>, stale_after: u64) -> (String, Tone) {
+    let Some(at) = state.and_then(|s| s.checked_at.as_deref()) else {
+        return ("–".into(), Tone::Dim);
+    };
+    let Some((age, stale)) = crate::status::hms_age(at, stale_after) else {
+        return ("–".into(), Tone::Dim);
+    };
+    if stale {
+        (format!("{age}!"), Tone::Yellow)
+    } else {
+        (age, Tone::Dim)
+    }
+}
+
+fn matrix_cells(h: &Host, cfg: &Config) -> MatrixCells {
+    let state = h.agent.as_ref();
+    let stale_after = cfg.interval.saturating_mul(12).clamp(120, 600);
+    let checked = short_checked(state, stale_after);
+    let Some(probe) = state.and_then(|s| s.last.as_ref()) else {
+        return MatrixCells {
+            magpie: ("?".into(), Tone::Dim),
+            link: ("?".into(), Tone::Dim),
+            gateway: ("?".into(), Tone::Dim),
+            agents: ("–".into(), Tone::Dim),
+            warn: ("–".into(), Tone::Dim),
+            checked,
+        };
+    };
+    if probe.ssh_error.is_some() {
+        return MatrixCells {
+            magpie: ("✗ ssh".into(), Tone::Red),
+            link: ("✗".into(), Tone::Red),
+            gateway: ("?".into(), Tone::Dim),
+            agents: ("–".into(), Tone::Dim),
+            warn: ("! ssh".into(), Tone::Red),
+            checked,
+        };
+    }
+    let magpie = if !probe.installed() {
+        ("– none".into(), Tone::Dim)
+    } else if !probe.running() {
+        ("✗ down".into(), Tone::Red)
+    } else if probe.daemon_installed && !probe.daemon_active() {
+        ("! daemon".into(), Tone::Yellow)
+    } else if probe.daemon_installed && !probe.daemon_path_ok {
+        ("! PATH".into(), Tone::Yellow)
+    } else {
+        ("✓ run".into(), Tone::Green)
+    };
+    let link = match &probe.magpie.reach {
+        Reach::Ok { .. } => ("✓ ok".to_string(), Tone::Green),
+        Reach::Timeout | Reach::Failed(_) => ("✗ fail".to_string(), Tone::Red),
+        Reach::Unchecked => ("? none".to_string(), Tone::Dim),
+    };
+    let gateway = match &probe.provider {
+        ProviderCheck::Missing => ("! missing".to_string(), Tone::Yellow),
+        ProviderCheck::Mismatch(_) => ("! wrong".to_string(), Tone::Yellow),
+        ProviderCheck::Unknown => {
+            if probe.installed() {
+                ("? unknown".to_string(), Tone::Dim)
+            } else {
+                ("– none".to_string(), Tone::Dim)
+            }
+        }
+        ProviderCheck::Points => {
+            if !probe.provider_key_set {
+                ("! key".to_string(), Tone::Yellow)
+            } else if probe.provider_models.is_empty() {
+                ("! 0 models".to_string(), Tone::Yellow)
+            } else {
+                ("✓ ready".to_string(), Tone::Green)
+            }
+        }
+    };
+    let rows = probe.rows_or_core();
+    let detected = rows.iter().filter(|r| r.installed).count();
+    let agents = (
+        format!("{detected}/{}", rows.len()),
+        if detected == 0 && !rows.is_empty() {
+            Tone::Dim
+        } else {
+            Tone::Plain
+        },
+    );
+    let tunnel_port = h
+        .magpie
+        .as_ref()
+        .map(|m| m.tunnel_port(&cfg.local.magpie, &h.alias))
+        .unwrap_or_else(|| cfg.local.magpie.port_for(&h.alias));
+    let warnings = probe.warnings(tunnel_port, usable_proxy_port(h, cfg));
+    let warn = if warnings.is_empty() {
+        ("–".into(), Tone::Dim)
+    } else {
+        (format!("! {}", warnings.len()), Tone::Yellow)
+    };
+    MatrixCells {
+        magpie,
+        link,
+        gateway,
+        agents,
+        warn,
+        checked,
+    }
+}
+
+/// Local gateway baseline is a peripheral fact: healthy rows do not need it
+/// repeated in every view. Surface it only when it is unchecked or unhealthy.
+pub fn local_gateways_ok(cfg: &Config) -> bool {
+    let g = &cfg.net_gateways;
+    g.checked && g.proxy.ok && g.magpie.ok
+}
+
+fn detail_lines_for_matrix(h: &Host, cfg: &Config, width: usize) -> Vec<StyledLine> {
+    let mut block = if h.agent.as_ref().and_then(|s| s.last.as_ref()).is_none() {
+        let status = match h.agent.as_ref() {
+            Some(st) if st.checking => "checking…",
+            _ => "not checked yet (press r)",
+        };
+        wrap_warning(status, width.saturating_sub(2))
+    } else {
+        host_details(h, cfg, width.saturating_sub(2))
+    };
+    for l in &mut block {
+        l.segs.insert(0, Seg::new("  ", Tone::Plain));
+    }
+    block
+}
+
+/// Read-only agent board with optional selected host highlight. Wide
+/// terminals get a fixed-column comparison matrix; narrower terminals get a
+/// compact two-line row. The selected host expands to the full fact lines so
+/// detail is still one keypress away without turning the fleet into a wall of
+/// wrapped text.
 pub fn build_agent_view(
     hosts: &[Host],
     cfg: &Config,
@@ -585,40 +723,156 @@ pub fn build_agent_view(
         .iter()
         .filter(|h| host_visible(h, &cfg.filter, &cfg.exclude))
         .collect();
-    if !visible.is_empty() {
+    if !visible.is_empty() && !local_gateways_ok(cfg) {
         let mut local = local_gateways_line(cfg);
         clip_line(&mut local, width);
         lines.push(local);
         lines.push(StyledLine::new());
     }
     let mut selected_span = None;
-    for (pos, h) in visible.iter().enumerate() {
-        if pos > 0 {
-            lines.push(StyledLine::new());
-        }
-        let start = lines.len();
-        let mut block = host_block(h, cfg, width);
-        let end = start + block.len();
-        if selected == Some(pos) {
-            for l in &mut block {
-                if !l.segs.is_empty() {
-                    render::set_highlight(l, true);
-                }
+    if visible.is_empty() {
+        if cfg.filter.is_some() || !cfg.exclude.is_empty() {
+            let what = match (&cfg.filter, cfg.exclude.is_empty()) {
+                (Some(p), _) => format!("no host matches \"{p}\""),
+                (None, false) => "every host is excluded".to_string(),
+                (None, true) => String::new(),
+            };
+            if !what.is_empty() {
+                lines.push(StyledLine {
+                    segs: vec![Seg::new(what, Tone::Dim)],
+                    ..StyledLine::new()
+                });
             }
-            selected_span = Some((start, end));
         }
-        lines.extend(block);
-    }
-    if visible.is_empty() && (cfg.filter.is_some() || !cfg.exclude.is_empty()) {
-        let what = match (&cfg.filter, cfg.exclude.is_empty()) {
-            (Some(p), _) => format!("no host matches \"{p}\""),
-            (None, false) => "every host is excluded".to_string(),
-            (None, true) => String::new(),
+        clip_lines(&mut lines, width);
+        return AgentView {
+            lines,
+            selected: selected_span,
         };
-        if !what.is_empty() {
-            let mut l = StyledLine::new();
-            l.push(Seg::new(what, Tone::Dim));
-            lines.push(l);
+    }
+
+    let cells: Vec<MatrixCells> = visible.iter().map(|h| matrix_cells(h, cfg)).collect();
+    let host_w = visible
+        .iter()
+        .map(|h| h.label().width())
+        .max()
+        .unwrap_or(4)
+        .clamp(6, 18);
+    let magpie_w = 9usize;
+    let link_w = 7usize;
+    let gateway_w = cells
+        .iter()
+        .map(|c| c.gateway.0.width())
+        .max()
+        .unwrap_or(9)
+        .clamp(9, 11);
+    let agents_w = 6usize;
+    let warn_w = 6usize;
+    let checked_w = 7usize;
+    let needed = 2
+        + host_w
+        + 2
+        + magpie_w
+        + 2
+        + link_w
+        + 2
+        + gateway_w
+        + 2
+        + agents_w
+        + 2
+        + warn_w
+        + 2
+        + checked_w;
+    let wide = width >= needed && width >= 84;
+
+    if wide {
+        let mut hdr = StyledLine::new();
+        hdr.push_raw("  ");
+        let cols: [(&str, usize); 7] = [
+            ("HOST", host_w),
+            ("MAGPIE", magpie_w),
+            ("LINK", link_w),
+            ("GATEWAY", gateway_w),
+            ("AGENTS", agents_w),
+            ("WARN", warn_w),
+            ("CHECKED", checked_w),
+        ];
+        for (i, (title, w)) in cols.iter().enumerate() {
+            if i > 0 {
+                hdr.push_raw("  ");
+            }
+            let text = format!("{:<w$}", title, w = *w);
+            hdr.push(Seg::new(fit(&text, *w), Tone::Accent));
+        }
+        lines.push(hdr);
+    }
+
+    for (pos, h) in visible.iter().enumerate() {
+        let c = &cells[pos];
+        let start = lines.len();
+        if wide {
+            let mut row = StyledLine::new();
+            row.push_raw("  ");
+            row.push(Seg::new(
+                format!("{:<host_w$}", fit(&h.label(), host_w)),
+                Tone::Bold,
+            ));
+            let cell = |row: &mut StyledLine, text: &str, tone: Tone, w: usize| {
+                row.push_raw("  ");
+                row.push(Seg::new(format!("{:<w$}", fit(text, w)), tone));
+            };
+            cell(&mut row, &c.magpie.0, c.magpie.1, magpie_w);
+            cell(&mut row, &c.link.0, c.link.1, link_w);
+            cell(&mut row, &c.gateway.0, c.gateway.1, gateway_w);
+            cell(&mut row, &c.agents.0, c.agents.1, agents_w);
+            cell(&mut row, &c.warn.0, c.warn.1, warn_w);
+            row.push_raw("  ");
+            row.push(Seg::new(
+                format!("{:<checked_w$}", fit(&c.checked.0, checked_w)),
+                c.checked.1,
+            ));
+            lines.push(row);
+        } else {
+            let mut title = StyledLine::new();
+            title.push_raw("  ");
+            title.push(Seg::new(fit(&h.label(), host_w), Tone::Bold));
+            title.push_raw("  ");
+            title.push(Seg::new(c.checked.0.clone(), c.checked.1));
+            lines.push(title);
+            let token = |label: &str, value: &str, tone: Tone| -> Vec<Seg> {
+                vec![
+                    Seg::new(format!("{label} "), Tone::Dim),
+                    Seg::new(value.to_string(), tone),
+                ]
+            };
+            let mut tokens = vec![
+                token("magpie", &c.magpie.0, c.magpie.1),
+                token("link", &c.link.0, c.link.1),
+                token("gateway", &c.gateway.0, c.gateway.1),
+                token("agents", &c.agents.0, c.agents.1),
+            ];
+            if c.warn.0 != "–" {
+                tokens.push(token("warn", &c.warn.0, c.warn.1));
+            }
+            for mut l in wrap_tokens("    ", tokens, width) {
+                clip_line(&mut l, width);
+                lines.push(l);
+            }
+        }
+        if selected == Some(pos) {
+            let mut details = detail_lines_for_matrix(h, cfg, width);
+            clip_lines(&mut details, width);
+            lines.extend(details);
+            if let Some(row) = lines.get_mut(start) {
+                render::set_highlight(row, true);
+            }
+            for l in &mut lines[start + 1..] {
+                l.highlight = true;
+            }
+            selected_span = Some((start, lines.len()));
+            if pos + 1 < visible.len() {
+                lines.push(StyledLine::new());
+            }
         }
     }
     clip_lines(&mut lines, width);
@@ -629,7 +883,40 @@ pub fn build_agent_view(
 }
 
 pub fn build_agent(hosts: &[Host], cfg: &Config, width: usize) -> Vec<StyledLine> {
-    build_agent_view(hosts, cfg, width, None).lines
+    let mut lines = build_agent_view(hosts, cfg, width, None).lines;
+    // One-shot / copy output has no selected row to expand, so append the
+    // actionable notes (ssh failures and warnings) under the matrix. Full
+    // facts stay one Enter away in the TUI.
+    let mut notes: Vec<StyledLine> = Vec::new();
+    for h in hosts
+        .iter()
+        .filter(|h| host_visible(h, &cfg.filter, &cfg.exclude))
+    {
+        let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) else {
+            continue;
+        };
+        if let Some(err) = &probe.ssh_error {
+            notes.extend(wrap_note(
+                &format!("{}: ssh: {err}", h.label()),
+                width,
+                Tone::Red,
+            ));
+            continue;
+        }
+        let tunnel_port = h
+            .magpie
+            .as_ref()
+            .map(|m| m.tunnel_port(&cfg.local.magpie, &h.alias))
+            .unwrap_or_else(|| cfg.local.magpie.port_for(&h.alias));
+        for w in probe.warnings(tunnel_port, usable_proxy_port(h, cfg)) {
+            notes.extend(wrap_warning(&format!("{}: {w}", h.label()), width));
+        }
+    }
+    if !notes.is_empty() {
+        lines.push(StyledLine::new());
+        lines.extend(notes);
+    }
+    lines
 }
 
 pub fn agent_legend() -> StyledLine {
@@ -696,13 +983,15 @@ pub fn workspace_header(h: &Host, tab: WorkspaceTab, width: usize) -> StyledLine
     head.push(Seg::new("  ", Tone::Faint));
     for (i, t) in WorkspaceTab::ALL.iter().enumerate() {
         if i > 0 {
-            head.push(Seg::new(" ", Tone::Faint));
+            head.push(Seg::new("  ", Tone::Faint));
         }
         let name = t.label();
         if *t == tab {
-            head.push(Seg::new(format!("[{name}]"), Tone::Accent));
+            // Reverse video marks the active tab without relying on colour;
+            // the brackets keep the selected page identifiable in Ctrl-C copy.
+            head.push(Seg::new(format!("[{name}]"), Tone::Focus));
         } else {
-            head.push(Seg::new(name, Tone::Dim));
+            head.push(Seg::new(format!(" {name} "), Tone::Dim));
         }
     }
     let tab_w: usize = head.segs.iter().map(Seg::width).sum();
@@ -746,18 +1035,42 @@ pub fn build_workspace_overview_agent(h: &Host, cfg: &Config, width: usize) -> V
         clip_lines(&mut lines, width);
         return lines;
     }
-    let facts = build_facts(h, cfg, probe);
-    lines.extend(wrap_fields(
-        "  ",
+    // One compact summary line; full facts, warnings and key state belong to
+    // the agent tab (`a`).
+    let c = matrix_cells(h, cfg);
+    let token = |label: &str, value: &str, tone: Tone| -> Vec<Seg> {
         vec![
-            ("magpie", facts.magpie),
-            ("link", facts.link),
-            ("agents", facts.agents),
-        ],
-        width,
-    ));
-    for w in &facts.warnings {
-        lines.extend(wrap_warning(w, width));
+            Seg::new(format!("{label} "), Tone::Dim),
+            Seg::new(value.to_string(), tone),
+        ]
+    };
+    let mut tokens = vec![
+        token("magpie", &c.magpie.0, c.magpie.1),
+        token("link", &c.link.0, c.link.1),
+        token("gateway", &c.gateway.0, c.gateway.1),
+        token("agents", &c.agents.0, c.agents.1),
+    ];
+    if c.warn.0 != "–" {
+        tokens.push(token("warn", &c.warn.0, c.warn.1));
+    }
+    for mut l in wrap_tokens("  agent    ", tokens, width) {
+        clip_line(&mut l, width);
+        lines.push(l);
+    }
+    if c.warn.0 != "–" {
+        for w in probe.warnings(
+            h.magpie
+                .as_ref()
+                .map(|m| m.tunnel_port(&cfg.local.magpie, &h.alias))
+                .unwrap_or_else(|| cfg.local.magpie.port_for(&h.alias)),
+            usable_proxy_port(h, cfg),
+        ) {
+            for mut l in wrap_warning(&w, width) {
+                // keep the warning under the agent summary
+                clip_line(&mut l, width);
+                lines.push(l);
+            }
+        }
     }
     clip_lines(&mut lines, width);
     lines
@@ -779,9 +1092,15 @@ pub fn build_workspace_agent(
     let mut lines: Vec<StyledLine> = Vec::new();
     lines.push(workspace_header(h, tab, width));
     lines.push(StyledLine::new());
-    let mut local = local_gateways_line(cfg);
-    clip_line(&mut local, width);
-    lines.push(local);
+    if !local_gateways_ok(cfg) {
+        let mut local = local_gateways_line(cfg);
+        clip_line(&mut local, width);
+        lines.push(local);
+        lines.push(StyledLine::new());
+    } else {
+        // Header + blank already form the separation; keep the healthy local
+        // baseline out of the way.
+    }
 
     let Some(state) = &h.agent else {
         lines.push(StyledLine::new());
@@ -855,6 +1174,9 @@ pub fn build_workspace_agent(
     let apply_texts: Vec<String> = rows
         .iter()
         .map(|row| {
+            if !checked.contains(&row.id) {
+                return "unchecked · untouched".into();
+            }
             let chosen = models.get(&row.id);
             match chosen {
                 Some(m) => format!("→ {m}"),
@@ -865,7 +1187,7 @@ pub fn build_workspace_agent(
             }
         })
         .collect();
-    let prefix_w = 2 + 4 + name_w + 2 + 15;
+    let prefix_w = 2 + 4 + name_w + 2 + 15 + 2;
     let cw = current_values
         .iter()
         .map(|c| c.width())
@@ -880,6 +1202,7 @@ pub fn build_workspace_agent(
         hdr.push(Seg::new(format!("{:<name_w$}", "agent"), Tone::Dim));
         hdr.push_raw("  ");
         hdr.push(Seg::new(format!("{:<15}", "detected"), Tone::Dim));
+        hdr.push_raw("  ");
         hdr.push(Seg::new(format!("{:<cw$}", "current model"), Tone::Dim));
         hdr.push_raw("  ");
         hdr.push(Seg::new("apply", Tone::Dim));
@@ -911,6 +1234,7 @@ pub fn build_workspace_agent(
         let det = detected_seg(row);
         if wide {
             l.push(Seg::new(format!("{:<15}", det.text), det.tone));
+            l.push_raw("  ");
             l.push(Seg::new(
                 format!("{:<cw$}", current),
                 if row.model.is_some() {
@@ -922,7 +1246,9 @@ pub fn build_workspace_agent(
             l.push_raw("  ");
             l.push(Seg::new(
                 apply_text.clone(),
-                if chosen.is_some() {
+                if !is_checked {
+                    Tone::Dim
+                } else if chosen.is_some() {
                     Tone::Accent
                 } else {
                     Tone::Plain
@@ -949,7 +1275,9 @@ pub fn build_workspace_agent(
             app.push(Seg::new("        apply    ", Tone::Dim));
             app.push(Seg::new(
                 apply_text,
-                if chosen.is_some() {
+                if !is_checked {
+                    Tone::Dim
+                } else if chosen.is_some() {
                     Tone::Accent
                 } else {
                     Tone::Plain
@@ -986,32 +1314,17 @@ pub fn build_workspace_agent(
         }
     }
     lines.push(StyledLine::new());
-    let mut tokens: Vec<Vec<Seg>> = vec![
-        vec![
-            Seg::new("Space", Tone::Accent),
-            Seg::new(" check", Tone::Dim),
-        ],
-        vec![Seg::new("m", Tone::Accent), Seg::new(" model", Tone::Dim)],
-        vec![Seg::new("a", Tone::Accent), Seg::new(" Apply", Tone::Dim)],
-        vec![
-            Seg::new("k", Tone::Accent),
-            Seg::new(" gateway key", Tone::Dim),
-        ],
-        vec![
-            Seg::new("t", Tone::Accent),
-            Seg::new(" Magpie TUI", Tone::Dim),
-        ],
-        vec![
-            Seg::new("u", Tone::Accent),
-            Seg::new(" update Magpie", Tone::Dim),
-        ],
-    ];
+    // Key hints live in the shared footer, not in the body. Only the routing
+    // fact that the footer has no room for stays here.
     let proxy_note = match usable_proxy_port(h, cfg) {
         Some(p) => format!("network actions proxy-first via 127.0.0.1:{p}, direct fallback"),
         None => "no remote proxy confirmed: actions recheck, else run direct".to_string(),
     };
-    tokens.push(vec![Seg::new(proxy_note, Tone::Dim)]);
-    lines.extend(wrap_tokens("  ", tokens, width));
+    lines.extend(wrap_tokens(
+        "  ",
+        vec![vec![Seg::new(proxy_note, Tone::Dim)]],
+        width,
+    ));
     clip_lines(&mut lines, width);
     (lines, selected_span)
 }
@@ -1072,6 +1385,20 @@ AI\tno
         }
     }
 
+    fn healthy_gateways() -> crate::magpie::LocalGateways {
+        crate::magpie::LocalGateways {
+            checked: true,
+            proxy: crate::magpie::LocalGatewayCheck {
+                ok: true,
+                detail: String::new(),
+            },
+            magpie: crate::magpie::LocalGatewayCheck {
+                ok: true,
+                detail: "0.1.6896".into(),
+            },
+        }
+    }
+
     fn host_with(probe_text: &str) -> Host {
         let mut h = Host::new("lab-a".into());
         let mut st = AgentState::new();
@@ -1083,15 +1410,21 @@ AI\tno
 
     #[test]
     fn board_has_one_heading_three_fact_lines_and_conditional_warnings() {
-        let cfg = Config::default();
+        let cfg = Config {
+            net_gateways: healthy_gateways(),
+            ..Config::default()
+        };
         let mut h = host_with(PROBE);
         h.proxy = Some(usable_proxy(7880));
-        let lines = build_agent(&[h.clone()], &cfg, 140);
-        let rendered = all_text(&lines);
+        let view = build_agent_view(&[h.clone()], &cfg, 140, Some(0));
+        let rendered = all_text(&view.lines);
         assert_eq!(rendered.matches("lab-a").count(), 1);
+        assert!(rendered.contains("HOST"));
+        assert!(rendered.contains("MAGPIE"));
+        assert!(rendered.contains("✓ run"));
         assert!(rendered.contains("✓ running 0.1.6896 serve"));
         assert!(rendered.contains("daemon ✓ active"));
-        assert!(rendered.contains("link ✓ :34250 ok 200 12ms"));
+        assert!(rendered.contains("✓ :34250 ok 200 12ms"));
         assert!(rendered.contains("mac ✓"));
         assert!(rendered.contains("2 models"));
         assert!(rendered.contains("key ✓ set"));
@@ -1107,21 +1440,49 @@ AI\tno
     }
 
     #[test]
-    fn board_without_warnings_is_exactly_heading_plus_three_lines() {
-        let cfg = Config::default();
+    fn board_is_a_compact_matrix_and_hides_healthy_local_baseline() {
+        let cfg = Config {
+            net_gateways: healthy_gateways(),
+            ..Config::default()
+        };
         let probe_text = PROBE.replace("7897", "7880").replace("AI\tno", "AI\tyes");
         let mut h = host_with(&probe_text);
-        // Give the net channel a usable proxy at 7880 so the daemon matches.
         h.proxy = Some(usable_proxy(7880));
-        let lines = build_agent(&[h], &cfg, 200);
-        assert_eq!(lines.len(), 6, "{}", all_text(&lines));
-        assert!(text(&lines[0]).contains("local  proxy 127.0.0.1:"));
-        assert!(text(&lines[0]).contains("magpie 127.0.0.1:"));
-        assert!(text(&lines[1]).trim().is_empty());
-        assert!(text(&lines[2]).starts_with("▌ lab-a"));
-        assert!(text(&lines[3]).starts_with("  magpie "));
-        assert!(text(&lines[4]).starts_with("  link "));
-        assert!(text(&lines[5]).starts_with("  agents "));
+        // Wide matrix without an expanded row: header + one row only.
+        let board = build_agent(std::slice::from_ref(&h), &cfg, 200);
+        assert_eq!(board.len(), 2, "{}", all_text(&board));
+        assert!(!all_text(&board).contains("local  proxy"));
+        assert!(text(&board[0]).starts_with("  HOST"));
+        assert!(text(&board[0]).contains("CHECKED"));
+        assert!(text(&board[1]).contains("lab-a"));
+        assert!(text(&board[1]).contains("✓ run"));
+        assert!(text(&board[1]).contains("✓ ready"));
+        // Selected row expands the full facts without repeating the heading.
+        let view = build_agent_view(std::slice::from_ref(&h), &cfg, 200, Some(0));
+        assert!(view.lines.len() > 2, "{}", all_text(&view.lines));
+        let rendered = all_text(&view.lines);
+        assert_eq!(rendered.matches("lab-a").count(), 1, "{rendered}");
+        assert!(rendered.contains("✓ running 0.1.6896 serve"), "{rendered}");
+        assert!(rendered.contains("agents Claude"), "{rendered}");
+        assert!(rendered.contains("(2/4)"), "{rendered}");
+        // Unchecked local gateways surface the baseline warning row.
+        let default_cfg = Config::default();
+        let with_local = all_text(&build_agent(std::slice::from_ref(&h), &default_cfg, 200));
+        assert!(
+            with_local.contains("local  proxy 127.0.0.1:"),
+            "{with_local}"
+        );
+    }
+
+    #[test]
+    fn board_rows_are_dense_without_blank_separators() {
+        let cfg = Config {
+            net_gateways: healthy_gateways(),
+            ..Config::default()
+        };
+        let hosts = vec![host_with(PROBE), host_with(PROBE)];
+        let view = build_agent_view(&hosts, &cfg, 140, None);
+        assert_eq!(view.lines.len(), 3, "{}", all_text(&view.lines));
     }
 
     #[test]
@@ -1169,7 +1530,8 @@ AI\tno
         assert!(text(&lines[start]).starts_with("▸ "));
         assert!(text(&lines[start]).contains("[ ] Claude Code"));
         assert_eq!(end - start, 1);
-        assert!(rendered.contains("default → mac/auto/demo-fast[1m]"));
+        assert!(rendered.contains("unchecked · untouched"));
+        assert!(!rendered.contains("default → mac/auto/demo-fast[1m]"));
         assert!(rendered.contains("set on remote (kept)"));
         assert!(rendered.contains("no remote proxy confirmed: actions recheck, else run direct"));
         let mut with_proxy = h.clone();
@@ -1228,10 +1590,10 @@ AI\tno
              AL\t  VS Code   —   ~/Library/Application Support/Code/User/settings.json\n"
         );
         let h = host_with(&probe_text);
-        let board = all_text(&build_agent(std::slice::from_ref(&h), &cfg, 160));
+        let board = all_text(&build_agent_view(std::slice::from_ref(&h), &cfg, 160, Some(0)).lines);
         assert!(board.contains("OpenCode ✓ magpie/auto/demo"), "{board}");
         assert!(board.contains("VS Code ✓ —"), "{board}");
-        assert!(board.contains("(4/6)"), "{board}");
+        assert!(board.contains("4/6"), "{board}");
 
         let checked = HashSet::new();
         let models = HashMap::new();
@@ -1281,8 +1643,8 @@ AI\tno
              AL\t  Antigravity   —  ·  effort —  ~/.antigravity/settings.json\n"
         );
         let h = host_with(&probe_text);
-        let board = all_text(&build_agent(std::slice::from_ref(&h), &cfg, 160));
-        assert!(board.contains("agy ✓"), "{board}");
+        let board = all_text(&build_agent_view(std::slice::from_ref(&h), &cfg, 160, Some(0)).lines);
+        assert!(board.contains("agy"), "{board}");
         assert!(!board.contains("Antigravity"), "{board}");
         let (lines, _) = build_workspace_agent(
             &h,
