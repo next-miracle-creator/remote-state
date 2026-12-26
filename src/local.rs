@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use crate::ext::ExtData;
 use crate::magpie::MagpieSettings;
 use crate::proxy::ProxySettings;
 
@@ -28,6 +29,8 @@ pub struct LocalConfig {
     pub proxy: ProxySettings,
     /// Local Magpie tunnel LaunchAgent conventions (`magpie <key> <value>`).
     pub magpie: MagpieSettings,
+    /// Extension-owned local preferences payload.
+    pub ext: ExtData,
 }
 
 impl LocalConfig {
@@ -59,7 +62,11 @@ impl LocalConfig {
                 continue;
             }
             let mut it = line.split_whitespace();
-            match it.next() {
+            let Some(key) = it.next() else { continue };
+            if crate::ext::get().parse_local_directive(key, &mut it, &mut out) {
+                continue;
+            }
+            match Some(key) {
                 Some("pin") => {
                     for alias in it.flat_map(|tok| tok.split(',')) {
                         let Some(alias) = clean(alias) else { continue };

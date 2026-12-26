@@ -1509,8 +1509,13 @@ explicit `reconcile` command / opt-in LaunchAgent.
 
 ## Source layout
 
-- `src/main.rs` — CLI entry, TUI loop, filter prompt, per-host scheduler,
-  `--check`, clipboard.
+- `src/main.rs` — thin binary entry that installs the default extension and
+  calls the library entry point.
+- `src/lib.rs` — public library exports and `main(extension)`.
+- `src/app.rs` — CLI entry, TUI loop, filter prompt, per-host scheduler,
+  workspace, modals, `--check`, clipboard.
+- `src/ext.rs` — the downstream `Extension` trait, typed `ExtData` payloads,
+  `ExtTuiRequest`, and the process-wide extension registry.
 - `src/probe.rs` — `ssh` invocation, the embedded POSIX `sh` probe, record
   parser, control-character sanitization.
 - `src/model.rs` — data model, role classification, host order/filter, fit and
@@ -1537,6 +1542,17 @@ explicit `reconcile` command / opt-in LaunchAgent.
 - `src/keys.rs`, `src/status.rs` — shared keymap/help content and host
   readiness/age/freshness helpers used by the renderer and TUI.
 - `tests/cli.rs` — end-to-end tests with a fake `ssh` and fake LaunchAgents.
+- `docs/EXTENSIONS.md` — guide to building a downstream crate on the public
+  library interface.
+
+## Extending remote-state
+
+The binary is a thin wrapper around the reusable `remote_state` library. A
+downstream crate can depend on it, implement `remote_state::ext::Extension`,
+and call `remote_state::main(&MY_EXTENSION)` to add site-specific probe
+facts, custom views, columns, JSON fields or interactive workspace flows
+without forking the generic core. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md)
+for the hook groups, `ExtData` state model and a minimal crate example.
 
 ## Development
 

@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Reusable library + extension interface: `src/lib.rs` exports the crate and
+  `main(extension)`; `src/ext.rs` defines `Extension`, typed `ExtData`
+  payloads, `ExtTuiRequest` and a process-wide registry covering probe
+  records, CLI/local config, JSON fields, custom views, workspace sections
+  and interactive modals. The public binary uses the no-op
+  `DefaultExtension`; downstream crates can depend on the library and install
+  their own extension without forking the core. See `docs/EXTENSIONS.md`.
 - K1 tunnel ownership and opt-in Mac reconciler:
   - Proxy and Magpie LaunchAgents now run per-channel wrappers
     `ssh-proxy-<alias>` / `ssh-magpie-<alias>` (process name visible via

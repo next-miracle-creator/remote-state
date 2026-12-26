@@ -3334,6 +3334,7 @@ mod tests {
             gpu: false,
             procs: false,
             mem: false,
+            ext: crate::ext::ExtData::default(),
         };
         OpContext {
             channel: NetChannel::Proxy,

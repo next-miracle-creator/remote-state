@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::agent::AgentState;
+use crate::ext::ExtData;
 use crate::local::HostLayout;
 use crate::magpie::MagpieState;
 use crate::proxy::ProxyState;
@@ -17,6 +18,8 @@ pub enum View {
     Net,
     /// Magpie and coding-agent status on each host, with per-host Apply.
     Agent,
+    /// A view supplied by an installed extension.
+    Custom(&'static str),
 }
 
 impl View {
@@ -74,6 +77,22 @@ pub struct Gpu {
     pub temp: i64,
     pub power: f64, // W
     pub shared: bool,
+    /// Effective VRAM a new job may use when an extension provides a stronger
+    /// availability figure than raw hardware-free VRAM. `None` means raw free.
+    pub usable_mib: Option<i64>,
+    /// Backend-reported capacity, when it differs from hardware total.
+    pub capacity_mib: i64,
+    /// Backend-reported peak amount already held for future allocations.
+    pub reserved_mib: i64,
+    /// Effective capacity usable right now (before any future window).
+    pub usable_now_mib: Option<i64>,
+    /// The backend requires an explicit allocation before this card can be
+    /// used, so the job-size bounds below apply.
+    pub allocation_required: bool,
+    /// Lower/upper job-size bounds for a card that requires an allocation
+    /// (MiB, 0 = no bound).
+    pub min_job_mib: i64,
+    pub max_job_mib: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,6 +281,8 @@ pub struct ProbeStatus {
     pub processes: DomainState,
     pub storage: DomainState,
     pub warnings: Vec<ProbeWarning>,
+    /// Extension-owned domain state and probe metadata.
+    pub ext: Option<ExtData>,
 }
 
 impl Default for ProbeStatus {
@@ -272,6 +293,7 @@ impl Default for ProbeStatus {
             processes: DomainState::Unknown,
             storage: DomainState::Unknown,
             warnings: Vec::new(),
+            ext: None,
         }
     }
 }
@@ -282,6 +304,11 @@ impl ProbeStatus {
     /// Warnings do not make a snapshot incomplete: a mount that timed out is
     /// still a known storage domain with a partial warning.
     pub fn complete(&self) -> bool {
+        crate::ext::get().probe_complete(self)
+    }
+
+    /// Generic completeness check over the built-in domains only.
+    pub fn standard_complete(&self) -> bool {
         let ok = |s: DomainState| {
             matches!(
                 s,
@@ -403,6 +430,8 @@ pub struct Host {
     pub magpie: Option<MagpieState>,
     /// Magpie/agent workspace state for the `agent` view (probed on demand).
     pub agent: Option<AgentState>,
+    /// Opaque extension payload (for example a site-specific snapshot).
+    pub ext: Option<ExtData>,
 }
 
 impl Host {
@@ -423,6 +452,7 @@ impl Host {
             proxy: None,
             magpie: None,
             agent: None,
+            ext: None,
         }
     }
 
@@ -442,6 +472,7 @@ impl Host {
         self.gpus.clear();
         self.procs.clear();
         self.fs.clear();
+        self.ext = None;
         self.agent = None;
         self.sampled_at = None;
         self.probe = ProbeStatus::default();
@@ -736,7 +767,14 @@ pub fn gpu_free_mib(g: &Gpu) -> Option<i64> {
 
 /// VRAM this card can hand to a new job right now.
 pub fn gpu_avail_mib(g: &Gpu) -> Option<i64> {
-    gpu_free_mib(g)
+    match (g.usable_mib, gpu_free_mib(g)) {
+        // An extension-provided usability limit is not a promise that the
+        // memory is physically empty; hardware-free VRAM is the harder
+        // constraint, so take the smaller of the two.
+        (Some(b), Some(free)) => Some(b.max(0).min(free)),
+        (Some(b), None) => Some(b.max(0)),
+        (None, free) => free,
+    }
 }
 
 /// A job requirement. `cards == 1` means one card with at least `free_mib`
@@ -780,6 +818,14 @@ pub fn gpu_fits(g: &Gpu, need: &Need, max_util: Option<i64>) -> Option<i64> {
     let free = gpu_avail_mib(g)?;
     if free < need.free_mib {
         return None;
+    }
+    if g.allocation_required {
+        if g.min_job_mib > 0 && need.free_mib < g.min_job_mib {
+            return None;
+        }
+        if g.max_job_mib > 0 && need.free_mib > g.max_job_mib {
+            return None;
+        }
     }
     if let Some(mu) = max_util {
         if g.util < 0 || g.util > mu {

@@ -54,7 +54,7 @@ fn common_workspace() -> Vec<Hint> {
 }
 
 /// Tab-specific actions, shared by the footer and the contextual help.
-pub fn workspace_action_hints(tab: WorkspaceTab) -> Vec<Hint> {
+pub fn workspace_action_hints(tab: WorkspaceTab, extra: &[Hint]) -> Vec<Hint> {
     let mut out: Vec<Hint> = Vec::new();
     match tab {
         WorkspaceTab::Overview => {
@@ -89,12 +89,13 @@ pub fn workspace_action_hints(tab: WorkspaceTab) -> Vec<Hint> {
             out.push(Hint::new("i", "install interactive"));
         }
     }
+    out.extend_from_slice(extra);
     out
 }
 
 /// Hints for one workspace tab.
-pub fn workspace_hints(tab: WorkspaceTab) -> Vec<Hint> {
-    let mut out = workspace_action_hints(tab);
+pub fn workspace_hints(tab: WorkspaceTab, extra: &[Hint]) -> Vec<Hint> {
+    let mut out = workspace_action_hints(tab, extra);
     out.extend(common_workspace());
     out
 }
@@ -129,8 +130,8 @@ pub fn help_shell() -> Vec<(String, String)> {
     ]
 }
 
-pub fn help_view(view: View, free_rank: bool) -> Vec<(String, String)> {
-    match view {
+pub fn help_view(view: View, free_rank: bool, extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut rows = match view {
         View::All | View::Gpu | View::Data => {
             let mut v = vec![
                 (
@@ -178,10 +179,13 @@ pub fn help_view(view: View, free_rank: bool) -> Vec<(String, String)> {
             ),
             ("r".into(), "re-probe agent state".into()),
         ],
-    }
+        View::Custom(_) => Vec::new(),
+    };
+    rows.extend_from_slice(extra);
+    rows
 }
 
-pub fn help_workspace(tab: WorkspaceTab) -> Vec<(String, String)> {
+pub fn help_workspace(tab: WorkspaceTab, extra: &[(String, String)]) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = Vec::new();
     match tab {
         WorkspaceTab::Overview => {
@@ -231,6 +235,7 @@ pub fn help_workspace(tab: WorkspaceTab) -> Vec<(String, String)> {
             ));
         }
     }
+    v.extend_from_slice(extra);
     v
 }
 
@@ -265,6 +270,7 @@ pub fn help_lines(
     view: View,
     free_rank: bool,
     tab: Option<WorkspaceTab>,
+    extra: &[(String, String)],
     width: usize,
 ) -> Vec<StyledLine> {
     let mut lines: Vec<StyledLine> = Vec::new();
@@ -323,9 +329,9 @@ pub fn help_lines(
     } else {
         "fleet keys"
     };
-    let mut ctx = help_view(view, free_rank);
+    let mut ctx = help_view(view, free_rank, extra);
     if let Some(t) = tab {
-        ctx = help_workspace(t);
+        ctx = help_workspace(t, extra);
     }
     section(title, ctx, &mut lines);
     section("shared keys", help_shell(), &mut lines);
@@ -363,7 +369,7 @@ mod tests {
 
     #[test]
     fn workspace_hints_share_the_agent_proxy_and_install_actions() {
-        let agent = workspace_hints(WorkspaceTab::Agent);
+        let agent = workspace_hints(WorkspaceTab::Agent, &[]);
         let agent_text = format_hints(&agent, false);
         assert!(agent_text.contains("p harness proxy"), "{agent_text}");
         assert!(agent_text.contains("Space check"), "{agent_text}");
@@ -373,7 +379,7 @@ mod tests {
         assert!(agent_text.contains("Esc back"), "{agent_text}");
         assert!(agent_text.contains("? help"), "{agent_text}");
 
-        let ov = format_hints(&workspace_hints(WorkspaceTab::Overview), false);
+        let ov = format_hints(&workspace_hints(WorkspaceTab::Overview, &[]), false);
         assert!(ov.contains("g gpu"), "{ov}");
         assert!(ov.contains("a agent"), "{ov}");
         assert!(ov.contains("r refresh"), "{ov}");
@@ -381,7 +387,7 @@ mod tests {
 
     #[test]
     fn help_overlay_lists_the_same_keys_as_the_footer_and_action_row() {
-        let lines = help_lines(View::Agent, false, Some(WorkspaceTab::Agent), 76);
+        let lines = help_lines(View::Agent, false, Some(WorkspaceTab::Agent), &[], 76);
         let text = all_text(&lines);
         for needle in [
             "host workspace keys",
@@ -406,10 +412,11 @@ mod tests {
             View::All,
             false,
             Some(WorkspaceTab::Overview),
+            &[],
             76,
         ));
         assert!(ov.contains("jump to gpu"), "{ov}");
-        let net = all_text(&help_lines(View::Net, false, None, 76));
+        let net = all_text(&help_lines(View::Net, false, None, &[], 76));
         assert!(net.contains("fleet keys"), "{net}");
         assert!(net.contains("ensure"), "{net}");
         assert!(net.contains("fully quit"), "{net}");

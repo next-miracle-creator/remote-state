@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::magpie::{LocalGateways, MagpieSettings, ProviderCheck};
-use crate::model::{dedup_fs, gpu_free_mib, headroom, Headroom, Host, Roles};
+use crate::model::{dedup_fs, gpu_avail_mib, gpu_free_mib, headroom, Headroom, Host, Roles};
 use crate::proxy::{LocalStatus, ProxySettings, Reach};
 
 pub fn render(
@@ -32,7 +32,7 @@ pub fn render(
         .flat_map(|h| h.gpus.iter())
         .filter_map(gpu_free_mib)
         .max();
-    let summary = json!({
+    let mut summary = json!({
         "hosts_total": hosts.len(),
         "hosts_online": online.len(),
         "hosts_gpu_known": gpu_known.len(),
@@ -40,6 +40,9 @@ pub fn render(
         "idle_gpus": idle_gpus,
         "max_free_mib": max_free_mib,
     });
+    if let Some(obj) = summary.as_object_mut() {
+        obj.extend(crate::ext::get().summary_json(hosts));
+    }
     let v = json!({
         // Increment when an existing field changes meaning or disappears.
         "schema_version": 1,
@@ -78,7 +81,7 @@ fn probe_json(h: &Host) -> (bool, Value, Vec<String>) {
             })
         })
         .collect();
-    let value = json!({
+    let mut value = json!({
         "system": p.system.as_str(),
         "gpu": p.gpu.as_str(),
         "processes": p.processes.as_str(),
@@ -86,6 +89,9 @@ fn probe_json(h: &Host) -> (bool, Value, Vec<String>) {
         "complete": p.complete(),
         "warnings": warnings,
     });
+    if let Some(obj) = value.as_object_mut() {
+        obj.extend(crate::ext::get().probe_json(p));
+    }
     (p.complete(), value, p.warning_texts())
 }
 
@@ -94,7 +100,7 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
         .gpus
         .iter()
         .map(|g| {
-            json!({
+            let mut value = json!({
                 "index": g.index,
                 "name": g.name,
                 "util": g.util,
@@ -104,12 +110,16 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
                 "free_mib": gpu_free_mib(g),
                 // What a new job may actually take (`null` only means no
                 // hardware VRAM figure, for shared-memory devices).
-                "avail_mib": gpu_free_mib(g),
+                "avail_mib": gpu_avail_mib(g),
                 "headroom": headroom_str(headroom(g)),
                 "temp_c": g.temp,
                 "power_w": g.power,
                 "shared": g.shared,
-            })
+            });
+            if let Some(obj) = value.as_object_mut() {
+                obj.extend(crate::ext::get().gpu_json(h, g));
+            }
+            value
         })
         .collect();
     // Convenience summary so scripts do not have to re-derive the same
@@ -150,7 +160,7 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
         .collect();
 
     let (probe_complete, probe_value, probe_warnings) = probe_json(h);
-    if h.online {
+    let mut value = if h.online {
         if let Some(i) = &h.info {
             json!({
                 "alias": h.alias,
@@ -230,9 +240,12 @@ fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieS
             "magpie": magpie_json(h, magpie),
             "agent": agent_json(h, settings, magpie),
         })
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.extend(crate::ext::get().host_json(h));
     }
+    value
 }
-
 fn local_status_str(status: LocalStatus) -> &'static str {
     match status {
         LocalStatus::Running => "running",

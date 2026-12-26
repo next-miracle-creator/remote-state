@@ -1786,6 +1786,7 @@ exit 0
             gpu: false,
             procs: false,
             mem: false,
+            ext: crate::ext::ExtData::default(),
         };
         let args = interactive_install_args(&opts, "alpha", "echo 'hi there'\nexit 0\n");
         assert_eq!(args[args.len() - 2], "alpha");
@@ -2873,6 +2874,7 @@ printf 'payload' > "$out"
             gpu: false,
             procs: false,
             mem: false,
+            ext: crate::ext::ExtData::default(),
         };
         let args = magpie_tui_args(&opts, "h", Some("/home/u/.local/bin/magpie"), Some(7897));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3334,6 +3336,7 @@ exit 0
             gpu: false,
             procs: false,
             mem: false,
+            ext: crate::ext::ExtData::default(),
         };
 
         // Already cancelled: the child is never spawned.
@@ -3404,6 +3407,7 @@ exit 0
             gpu: false,
             procs: false,
             mem: false,
+            ext: crate::ext::ExtData::default(),
         };
         (opts, log)
     }

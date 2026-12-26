@@ -3,6 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::ext::ExtData;
 use crate::hosts::home_dir;
 use crate::local::LocalConfig;
 use crate::magpie::LocalGateways;
@@ -80,6 +81,8 @@ pub struct Config {
     pub reconcile_uninstall: bool,
     /// LaunchAgent StartInterval and persisted `--interval` for reconcile.
     pub reconcile_interval: u64,
+    /// Extension-owned configuration payload.
+    pub ext: ExtData,
 }
 
 impl Default for Config {
@@ -126,6 +129,7 @@ impl Default for Config {
             reconcile_install: false,
             reconcile_uninstall: false,
             reconcile_interval: DEFAULT_INTERVAL_SECS,
+            ext: ExtData::default(),
         }
     }
 }
@@ -183,6 +187,7 @@ impl Config {
             }
             _ => {}
         }
+        crate::ext::get().parse_prog(&cfg.prog.clone(), &mut cfg, &mut view_explicit);
 
         if let Ok(v) =
             env::var("REMOTE_STATE_SSH_CONFIG").or_else(|_| env::var("GPU_STATE_SSH_CONFIG"))
@@ -254,6 +259,10 @@ impl Config {
                 "--install-agent" => cfg.reconcile_install = true,
                 "--uninstall-agent" => cfg.reconcile_uninstall = true,
                 _ => {
+                    if crate::ext::get().parse_cli_arg(arg, &mut cfg, &mut view_explicit)? {
+                        i += 1;
+                        continue;
+                    }
                     if let Some(v) = arg.strip_prefix("--watch=") {
                         cfg.interval = parse_pos(v, "--watch")?;
                     } else if let Some(v) = arg.strip_prefix("--interval=") {
@@ -486,7 +495,7 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 pub fn help(cfg: &Config) -> String {
-    format!(
+    let mut out = format!(
         "Usage: {prog} [view] [options] [host ...]
 
 Observability and guarded action console for the hosts in ssh_config. Read-only
@@ -670,7 +679,9 @@ Full details, JSON schema and exact managed files: README.md.
         config = cfg.config_file.display(),
         interval = cfg.interval,
         ct = cfg.connect_timeout,
-    )
+    );
+    out.push_str(&crate::ext::get().extra_help(cfg));
+    out
 }
 
 #[cfg(test)]

@@ -8,9 +8,24 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::ext::ExtData;
 use crate::model::{
     fnum, num, Domain, DomainState, Fs, Gpu, HostInfo, ProbeStatus, ProbeWarning, Proc, WarningKind,
 };
+
+/// One extension record line (`<tag>\t<fields...>`) collected by the parser.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtraRecord {
+    pub tag: String,
+    pub fields: Vec<String>,
+}
+
+/// One extension domain state line (`S <domain> <state>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraDomain {
+    pub name: String,
+    pub state: DomainState,
+}
 
 pub const PROBE: &str = r#"#!/bin/sh
 # remote-state read-only probe. Emits tab-separated typed records.
@@ -217,7 +232,7 @@ if [ "${RS_MEM:-1}" = "1" ] && [ -r /proc/meminfo ]; then
     awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t) printf "M\t%s\t%s\n", t, a+0}' /proc/meminfo
 fi
 
-# Start disk jobs before the slow GPU/HPC queries. They use only /proc/mounts
+# Start disk jobs before the slow GPU/extension queries. They use only /proc/mounts
 # and df, so overlapping them hides an unresponsive NFS mount under other work.
 disk_parallel=0
 dseq=0
@@ -520,6 +535,8 @@ pub struct SshOpts {
     pub gpu: bool,
     pub procs: bool,
     pub mem: bool,
+    /// Extension request payload (site-specific probe options).
+    pub ext: ExtData,
 }
 
 impl SshOpts {
@@ -595,6 +612,8 @@ pub struct Outcome {
     pub gpus: Vec<Gpu>,
     pub procs: Vec<Proc>,
     pub fs: Vec<Fs>,
+    /// Extension-decoded probe payload.
+    pub ext: Option<ExtData>,
     /// End-to-end probe time, including connection setup and the remote script.
     pub probe_ms: u64,
     /// The SSH transport was refused before authentication (for example a
@@ -675,18 +694,26 @@ fn has_host_record(text: &str) -> bool {
     })
 }
 
+/// Quote a probe environment value for a POSIX shell command line.
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
     let started = Instant::now();
+    let mut env_parts = vec![
+        format!("RS_DISK={}", if disk { 1 } else { 0 }),
+        format!("RS_GPU={}", if opts.gpu { 1 } else { 0 }),
+        format!("RS_PROCS={}", if opts.procs { 1 } else { 0 }),
+        format!("RS_MEM={}", if opts.mem { 1 } else { 0 }),
+    ];
+    for (key, value) in crate::ext::get().probe_env(alias, opts) {
+        env_parts.push(format!("{key}={}", sh_quote(&value)));
+    }
     let mut cmd = Command::new(&opts.ssh);
     cmd.args(opts.args())
         .arg(alias)
-        .arg(format!(
-            "RS_DISK={} RS_GPU={} RS_PROCS={} RS_MEM={} sh -s",
-            if disk { 1 } else { 0 },
-            if opts.gpu { 1 } else { 0 },
-            if opts.procs { 1 } else { 0 },
-            if opts.mem { 1 } else { 0 },
-        ))
+        .arg(format!("{} sh -s", env_parts.join(" ")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -702,7 +729,13 @@ fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
     };
 
     if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(PROBE.as_bytes());
+        let extra = crate::ext::get().probe_script();
+        let _ = si.write_all(PROBE.trim_end().as_bytes());
+        if !extra.is_empty() {
+            let _ = si.write_all(b"\n");
+            let _ = si.write_all(extra.trim_end().as_bytes());
+        }
+        let _ = si.write_all(b"\n");
     }
 
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -775,11 +808,12 @@ fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
 
     let ok = matches!(&status, Some(s) if s.success()) && !out.is_empty();
     let text = String::from_utf8_lossy(&out);
-    let (mut outcome, stated) = parse_full(&text);
+    let (mut outcome, stated) = parse_full(&text, Some(opts));
     if ok {
         outcome.online = true;
         let requested = Requested::from(opts, disk);
-        outcome.probe = finalize_status(outcome.probe, stated, requested, true);
+        outcome.probe = finalize_status(outcome.probe, stated, requested, true, opts, disk);
+        crate::ext::get().post_probe(opts, alias, &mut outcome);
         outcome.probe_ms = elapsed.as_millis() as u64;
         return outcome;
     }
@@ -790,7 +824,7 @@ fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
     if has_host_record(&text) {
         outcome.online = true;
         let requested = Requested::from(opts, disk);
-        outcome.probe = finalize_status(outcome.probe, stated, requested, false);
+        outcome.probe = finalize_status(outcome.probe, stated, requested, false, opts, disk);
         let reason = if timed_out {
             format!(
                 "probe timed out after {}s; partial data",
@@ -815,6 +849,7 @@ fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
         }
         outcome.retryable = false;
         outcome.error = None;
+        crate::ext::get().post_probe(opts, alias, &mut outcome);
         outcome.probe_ms = elapsed.as_millis() as u64;
         return outcome;
     }
@@ -864,6 +899,8 @@ fn finalize_status(
     stated: [bool; 4],
     req: Requested,
     clean_exit: bool,
+    opts: &SshOpts,
+    disk: bool,
 ) -> ProbeStatus {
     if !req.gpu {
         probe.gpu = DomainState::Skipped;
@@ -880,6 +917,7 @@ fn finalize_status(
     } else if clean_exit && !stated[3] {
         probe.storage = DomainState::Ok;
     }
+    crate::ext::get().finalize_probe(opts, disk, &mut probe, clean_exit);
     probe
 }
 
@@ -927,13 +965,13 @@ fn ssh_error(stderr: &str, code: Option<i32>) -> String {
 
 #[cfg(test)]
 pub fn parse(text: &str) -> Outcome {
-    parse_full(text).0
+    parse_full(text, None).0
 }
 
 /// Parse plus which domains the stream stated explicitly (via `S` records). A
 /// clean SSH exit can upgrade "not stated" domains to `Ok`, but must never
 /// overwrite an explicit `unknown`/`unsupported` the script reported.
-fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
+fn parse_full(text: &str, opts: Option<&SshOpts>) -> (Outcome, [bool; 4]) {
     let mut o = Outcome::default();
     let mut info = HostInfo::default();
     let mut have_info = false;
@@ -943,6 +981,8 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
     let mut gpu_by_uuid: HashMap<String, i64> = HashMap::new();
     let mut docker_names: HashMap<String, String> = HashMap::new();
     let mut warnings: Vec<ProbeWarning> = Vec::new();
+    let mut extra_records: Vec<ExtraRecord> = Vec::new();
+    let mut extra_domains: Vec<ExtraDomain> = Vec::new();
     // Explicit per-domain state from `S` section-closure records, in the order
     // system, gpu, processes, storage. `None` means "the script did not say",
     // which only happens for legacy streams and gets inferred below.
@@ -976,6 +1016,8 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
                     temp: num(f[6]),
                     power: fnum(f[7]),
                     shared: false,
+                    usable_mib: None,
+                    ..Default::default()
                 });
             }
             Some("J") if f.len() >= 8 => {
@@ -992,6 +1034,8 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
                     temp: num(f[6]),
                     power: fnum(f[7]) / 1000.0,
                     shared: true,
+                    usable_mib: None,
+                    ..Default::default()
                 });
             }
             Some("U") if f.len() >= 3 => {
@@ -1061,6 +1105,11 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
                     if let Some(state) = parse_domain_state(f[2]) {
                         explicit[idx] = Some(state);
                     }
+                } else if let Some(state) = parse_domain_state(f[2]) {
+                    extra_domains.push(ExtraDomain {
+                        name: clean(f[1]),
+                        state,
+                    });
                 }
             }
             // Legacy disk sentinel: S disk.
@@ -1070,6 +1119,12 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
             }
             Some("E") => {
                 complete = true;
+            }
+            Some(tag) if crate::ext::get().probe_extra_tags().contains(&tag) => {
+                extra_records.push(ExtraRecord {
+                    tag: tag.to_string(),
+                    fields: f[1..].iter().map(|s| clean(s)).collect(),
+                });
             }
             _ => {}
         }
@@ -1146,6 +1201,7 @@ fn parse_full(text: &str) -> (Outcome, [bool; 4]) {
     o.procs = procs;
     o.fs = fs;
     o.probe = probe;
+    crate::ext::get().parse_probe(opts, &extra_records, &extra_domains, complete, &mut o);
     let stated = explicit.map(|s| s.is_some());
     (o, stated)
 }
@@ -1330,6 +1386,7 @@ mod tests {
             gpu: true,
             procs: false,
             mem: false,
+            ext: ExtData::default(),
         };
         let one_shot = opts(None).args().join(" ");
         assert!(one_shot.contains("BatchMode=yes"));
@@ -1381,6 +1438,7 @@ mod tests {
             gpu: true,
             procs: false,
             mem: true,
+            ext: crate::ext::ExtData::default(),
         }
     }
 

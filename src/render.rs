@@ -10,9 +10,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::cli::Config;
 use crate::magpie::{MagpieProbe, MagpieSettings, MagpieState, ProviderCheck};
 use crate::model::{
-    dedup_fs, fit, fit_groups, gpu_fits, gpu_free_mib, group_ready, headroom, host_visible,
-    human_kb, mib_g, need_label, pad, pct_of, role_agg, short_model, size_mib, sorted_gpus,
-    total_plan, DomainState, Fs, Gpu, Headroom, Host, Need, ProbeWarning, Role, Roles, TotalPlan,
+    dedup_fs, fit, fit_groups, gpu_avail_mib, gpu_fits, gpu_free_mib, group_ready, headroom,
+    host_visible, human_kb, mib_g, need_label, pad, pct_of, role_agg, short_model, size_mib,
+    sorted_gpus, total_plan, DomainState, Fs, Gpu, Headroom, Host, Need, ProbeWarning, Role, Roles,
+    TotalPlan,
 };
 use crate::net::NetChannel;
 use crate::proxy::{
@@ -207,7 +208,7 @@ fn forward_tone(state: ForwardState) -> Tone {
     }
 }
 
-fn host_heading(
+pub fn host_heading(
     h: &Host,
     cfg: &Config,
     roles: &Roles,
@@ -250,7 +251,7 @@ fn host_heading(
             .iter()
             .filter(|g| headroom(g) == Headroom::Idle)
             .count();
-        let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
+        let max_free = h.gpus.iter().filter_map(gpu_avail_mib).max();
         // The availability answer sits immediately after the alias, before
         // machine metadata: "which host has room?" is the primary question.
         // Only the idle tally takes status colour; the numbers remain the
@@ -321,7 +322,9 @@ fn host_heading(
                 .gpus
                 .iter()
                 .filter(|g| {
-                    !g.shared && g.mem_total > 0 && gpu_free_mib(g).unwrap_or(0) >= cfg.min_free_mib
+                    !g.shared
+                        && g.mem_total > 0
+                        && gpu_avail_mib(g).unwrap_or(0) >= cfg.min_free_mib
                 })
                 .count();
             primary.push(Seg::new(
@@ -509,9 +512,10 @@ struct CardCols {
     compact: bool,
     bar_w: usize,
     model_w: usize,
+    secondary: bool,
 }
 
-fn card_cols(width: usize) -> CardCols {
+fn card_cols(width: usize, secondary: bool) -> CardCols {
     let wide = width >= 92;
     let bar_w = if width < 78 {
         6
@@ -521,9 +525,9 @@ fn card_cols(width: usize) -> CardCols {
         10
     };
     let fixed = if wide {
-        // indent + GPU cell + model gap + FREE + two bar/percent groups +
-        // TEMP/PWR
-        44 + bar_w * 2
+        // indent + GPU cell + model gap + FREE + optional secondary capacity
+        // + two bar/percent groups + TEMP/PWR
+        44 + bar_w * 2 + if secondary { 8 } else { 0 }
     } else {
         50 + bar_w * 2
     };
@@ -534,15 +538,16 @@ fn card_cols(width: usize) -> CardCols {
         model_w: width
             .saturating_sub(fixed)
             .clamp(8, if wide { 20 } else { 12 }),
+        secondary: secondary && wide,
     }
 }
 
-fn right(text: &str, width: usize) -> String {
+pub fn right(text: &str, width: usize) -> String {
     let n = width.saturating_sub(text.width());
     format!("{}{}", " ".repeat(n), text)
 }
 
-fn pct_text(v: i64) -> String {
+pub fn pct_text(v: i64) -> String {
     if v >= 0 {
         format!("{v}%")
     } else {
@@ -576,18 +581,24 @@ fn temp_tone(t: i64) -> Tone {
 
 /// Header for the per-host card table. Only printed where `card_line` uses the
 /// wide, label-free layout; narrow terminals keep the old inline labels.
-fn card_header(width: usize) -> StyledLine {
-    let c = card_cols(width);
+fn card_header(width: usize, secondary: bool) -> StyledLine {
+    let c = card_cols(width, secondary);
     let mut l = StyledLine::new();
     l.push(Seg::new(format!("  {:<5} ", "GPU"), Tone::Accent));
     l.push(Seg::new(
         format!("{:<w$} ", "MODEL", w = c.model_w),
         Tone::Accent,
     ));
-    // Capacity first: FREE is the answer to "can this card take my job?",
-    // so it sits next to the card identity. Utilization, memory pressure and
-    // thermal data follow as context.
+    // Capacity first: FREE (and the extension-provided secondary capacity where
+    // it differs) is the answer to "can this card take my job?", so it sits
+    // next to the card identity.
+    // Utilization, memory pressure and thermal data follow as context.
     l.push(Seg::new(format!("{:>9}  ", "FREE"), Tone::Accent));
+    if c.secondary {
+        if let Some(label) = crate::ext::get().secondary_capacity_label() {
+            l.push(Seg::new(format!("  {:>4}  ", label), Tone::Accent));
+        }
+    }
     l.push(Seg::new(
         format!("{:<w$}", "UTIL", w = c.bar_w + 7),
         Tone::Accent,
@@ -603,14 +614,17 @@ fn card_header(width: usize) -> StyledLine {
 
 /// One full row per card: utilization and VRAM bars plus the remaining VRAM.
 /// Every card gets its own row so mixed servers are not reduced to one peak.
-fn card_line(g: &Gpu, width: usize) -> StyledLine {
-    let c = card_cols(width);
+fn card_line(g: &Gpu, width: usize, secondary: bool) -> StyledLine {
+    let c = card_cols(width, secondary);
     let mem_pct = if g.mem_total > 0 {
         pct_of(g.mem_used.max(0), g.mem_total)
     } else {
         -1
     };
     let free = (g.mem_total - g.mem_used.max(0)).max(0);
+    // Narrow rows have no secondary capacity column, so show usable VRAM
+    // directly instead of a hardware-free figure the extension may not allow.
+    let usable_free = gpu_avail_mib(g).unwrap_or(free);
 
     let mut l = StyledLine::new();
     l.push_raw(format!("  GPU{:<2} ", g.index));
@@ -618,14 +632,36 @@ fn card_line(g: &Gpu, width: usize) -> StyledLine {
     l.push_raw(" ");
 
     if c.wide {
-        // PRIMARY: free capacity. It is the only bold figure in the row.
+        // PRIMARY: usable capacity. It is the only bold figure in the row, and
+        // it yields that weight to the secondary capacity when the extension
+        // makes the hardware free figure misleading.
         let free_text = if g.mem_total > 0 {
             format!("{}/{}", mib_g(free), mib_g(g.mem_total))
         } else {
             "—".into()
         };
-        l.push(Seg::new(right(&free_text, 9), Tone::Bold));
+        let shown = gpu_avail_mib(g).filter(|b| *b != free);
+        let free_tone = if c.secondary && shown.is_some() {
+            Tone::Plain
+        } else {
+            Tone::Bold
+        };
+        l.push(Seg::new(right(&free_text, 9), free_tone));
         l.push_raw("  ");
+        if c.secondary {
+            // Same usable figure the fit logic uses: extension usable capacity
+            // capped by what is physically free. A dash when it equals FREE.
+            match shown {
+                Some(b) => l.push(Seg::new(
+                    format!("  {:>4}  ", mib_g(b)),
+                    if b > 0 { Tone::Green } else { Tone::Yellow },
+                )),
+                // The column is fleet-wide for alignment; a dash says this card
+                // has no extension-provided capacity limit, not that data is
+                // missing.
+                None => l.push(Seg::new(format!("  {:>4}  ", "–"), Tone::Dim)),
+            }
+        }
 
         // CONTEXT: activity. Dim labels and status colour make the bars quick
         // to compare without competing with the capacity number.
@@ -702,7 +738,7 @@ fn card_line(g: &Gpu, width: usize) -> StyledLine {
     } else if g.mem_total > 0 {
         push_bar(&mut l, mem_pct, c.bar_w, mem_tone(mem_pct));
         l.push_raw(" ");
-        let value = format!("{}/{}", mib_g(free), mib_g(g.mem_total));
+        let value = format!("{}/{}", mib_g(usable_free), mib_g(g.mem_total));
         l.push(Seg::new("free ", Tone::Dim));
         l.push(Seg::new(value.clone(), Tone::Bold));
         l.push_raw(" ".repeat(13usize.saturating_sub(5 + value.width())));
@@ -738,7 +774,7 @@ fn card_line(g: &Gpu, width: usize) -> StyledLine {
 /// the name at body weight. Bold is reserved for the card's primary capacity
 /// figure, so a container name cannot outrank the answer ("can this card take
 /// my job?").
-fn push_owner(l: &mut StyledLine, owner: &str) {
+pub fn push_owner(l: &mut StyledLine, owner: &str) {
     if let Some((kind, name)) = owner.split_once(' ') {
         if !kind.is_empty() && !name.is_empty() {
             l.push(Seg::new(format!("{kind} "), Tone::Dim));
@@ -759,7 +795,7 @@ fn push_owner(l: &mut StyledLine, owner: &str) {
 /// A selected/stable card gets a shape cue as well as the background fill, so
 /// the row is identifiable without relying on colour. The marker replaces the
 /// existing two-column indent, keeping every column aligned.
-pub(crate) fn set_highlight(l: &mut StyledLine, on: bool) {
+pub fn set_highlight(l: &mut StyledLine, on: bool) {
     l.highlight = on;
     if !on {
         return;
@@ -791,7 +827,7 @@ pub(crate) fn set_highlight(l: &mut StyledLine, on: bool) {
 /// the useful owner (the Unix user inside a container is usually root), and a
 /// plain process/PID is the fallback when Docker or cgroup data is absent.
 /// Equal-memory groups keep the longer-running one first so the row is stable.
-fn top_proc_lines(h: &Host, gpu: i64, width: usize) -> Vec<StyledLine> {
+pub fn top_proc_lines(h: &Host, gpu: i64, width: usize) -> Vec<StyledLine> {
     let Some(card) = h.gpus.iter().find(|g| g.index == gpu) else {
         return Vec::new();
     };
@@ -881,7 +917,7 @@ fn idle_count(cards: &[&Gpu]) -> usize {
 /// ranking and None inside a per-host multi-card section. Utilization state
 /// replaces temperature here: idle/warm/busy is more useful than degrees when
 /// deciding whether a card can take a job.
-fn fit_card_line(
+pub fn fit_card_line(
     h: Option<&Host>,
     g: &Gpu,
     width: usize,
@@ -908,7 +944,7 @@ fn fit_card_line(
     };
     // The free/fit views answer "can this card take a job", so they show the
     // same free VRAM figure they rank by.
-    let free = gpu_free_mib(g).unwrap_or_else(|| (g.mem_total - g.mem_used.max(0)).max(0));
+    let free = gpu_avail_mib(g).unwrap_or_else(|| (g.mem_total - g.mem_used.max(0)).max(0));
 
     let mut l = StyledLine::new();
     l.push_raw("  ");
@@ -1096,7 +1132,7 @@ fn build_free_ranking(
                     continue;
                 }
             }
-            let free = gpu_free_mib(g).unwrap_or(0);
+            let free = gpu_avail_mib(g).unwrap_or(0);
             if free >= min {
                 rows.push((hi, h, g, free));
             }
@@ -1130,7 +1166,7 @@ fn build_free_ranking(
                     !g.shared
                         && g.mem_total > 0
                         && cfg.max_util.is_none_or(|mu| g.util >= 0 && g.util <= mu)
-                        && gpu_free_mib(g).unwrap_or(0) >= min
+                        && gpu_avail_mib(g).unwrap_or(0) >= min
                 })
         })
         .count();
@@ -1597,7 +1633,13 @@ fn split_word_at_width(text: &str, max_width: usize) -> (&str, &str) {
 /// Greedy word wrap with a fixed prefix on the first line and an indented
 /// continuation prefix. Words longer than the remaining width (paths, URLs,
 /// unbroken SSH errors) are split instead of overflowing the panel.
-fn wrap_note(prefix: &str, cont: &str, body: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
+pub fn wrap_note(
+    prefix: &str,
+    cont: &str,
+    body: &str,
+    width: usize,
+    tone: Tone,
+) -> Vec<StyledLine> {
     let mut out = Vec::new();
     let mut l = StyledLine::new();
     l.push(Seg::new(prefix, Tone::Dim));
@@ -1817,7 +1859,7 @@ fn warning_lines(warnings: &[ProbeWarning], width: usize) -> Vec<StyledLine> {
         .collect()
 }
 
-fn offline_line(h: &Host, width: usize) -> StyledLine {
+pub fn offline_line(h: &Host, width: usize) -> StyledLine {
     let err = h.error.clone().unwrap_or_else(|| "unreachable".into());
     let mut l = StyledLine::new();
     l.offline = true;
@@ -1946,15 +1988,18 @@ pub fn build_all(
 
     // One table header for the whole fleet. Repeating it above every host
     // turned a comparison view into a stack of nearly identical mini-tables.
-    if online.iter().any(|h| !h.gpus.is_empty()) && card_cols(width).wide {
-        lines.push(card_header(width));
+    let show_secondary = online
+        .iter()
+        .any(|h| h.gpus.iter().any(|g| gpu_avail_mib(g) != gpu_free_mib(g)));
+    if online.iter().any(|h| !h.gpus.is_empty()) && card_cols(width, show_secondary).wide {
+        lines.push(card_header(width, show_secondary));
     }
 
     for h in online {
         lines.extend(host_heading(h, cfg, roles, true, width, total_mib));
         lines.extend(paths_lines(h, roles, width));
         for g in sorted_gpus(&h.gpus, sort_free) {
-            let mut l = card_line(g, width);
+            let mut l = card_line(g, width, show_secondary);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
@@ -1970,7 +2015,7 @@ pub fn build_all(
     lines
 }
 
-fn ordered<'a>(hosts: &'a [Host], cfg: &Config) -> Vec<&'a Host> {
+pub fn ordered<'a>(hosts: &'a [Host], cfg: &Config) -> Vec<&'a Host> {
     let mut v: Vec<&Host> = hosts
         .iter()
         .filter(|h| h.online && host_visible(h, &cfg.filter, &cfg.exclude))
@@ -1992,8 +2037,13 @@ pub fn build_gpu(
 ) -> Vec<StyledLine> {
     let mut lines = vec![section_heading("gpu fleet", width), StyledLine::new()];
     let hosts_ordered = ordered(hosts, cfg);
-    if hosts_ordered.iter().any(|h| h.online && !h.gpus.is_empty()) && card_cols(width).wide {
-        lines.push(card_header(width));
+    let show_secondary = hosts_ordered
+        .iter()
+        .any(|h| h.online && h.gpus.iter().any(|g| gpu_avail_mib(g) != gpu_free_mib(g)));
+    if hosts_ordered.iter().any(|h| h.online && !h.gpus.is_empty())
+        && card_cols(width, show_secondary).wide
+    {
+        lines.push(card_header(width, show_secondary));
     }
     for h in hosts_ordered {
         if !h.online {
@@ -2002,7 +2052,7 @@ pub fn build_gpu(
         }
         lines.extend(host_heading(h, cfg, roles, false, width, total_mib));
         for g in sorted_gpus(&h.gpus, sort_free) {
-            let mut l = card_line(g, width);
+            let mut l = card_line(g, width, show_secondary);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
@@ -2406,11 +2456,12 @@ pub fn build_workspace_gpu(
         l.push(Seg::new(format!("  {note}"), tone));
         lines.push(l);
     } else {
-        if !h.gpus.is_empty() && card_cols(width).wide {
-            lines.push(card_header(width));
+        let show_secondary = h.gpus.iter().any(|g| gpu_avail_mib(g) != gpu_free_mib(g));
+        if !h.gpus.is_empty() && card_cols(width, show_secondary).wide {
+            lines.push(card_header(width, show_secondary));
         }
         for g in sorted_gpus(&h.gpus, sort_free) {
-            let mut l = card_line(g, width);
+            let mut l = card_line(g, width, show_secondary);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
@@ -2508,7 +2559,7 @@ pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> Sty
         .iter()
         .filter(|g| headroom(g) == Headroom::Idle)
         .count();
-    let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
+    let max_free = h.gpus.iter().filter_map(gpu_avail_mib).max();
     if let Some(m) = max_free {
         l.push(Seg::new("max free ", Tone::Dim));
         l.push(Seg::new(mib_g(m), Tone::Bold));
@@ -2571,7 +2622,7 @@ pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> Sty
             .gpus
             .iter()
             .filter(|g| {
-                !g.shared && g.mem_total > 0 && gpu_free_mib(g).unwrap_or(0) >= cfg.min_free_mib
+                !g.shared && g.mem_total > 0 && gpu_avail_mib(g).unwrap_or(0) >= cfg.min_free_mib
             })
             .count();
         l.push(Seg::new(
@@ -2761,7 +2812,7 @@ pub fn workspace_stat_cards(h: &Host, cfg: &Config, width: usize) -> Vec<StyledL
             .iter()
             .filter(|g| headroom(g) == Headroom::Idle)
             .count();
-        let max_free = h.gpus.iter().filter_map(gpu_free_mib).max().unwrap_or(0);
+        let max_free = h.gpus.iter().filter_map(gpu_avail_mib).max().unwrap_or(0);
         l.push(Seg::new(
             format!("{idle}/{n} idle"),
             if idle > 0 { Tone::Green } else { Tone::Yellow },
@@ -2789,6 +2840,8 @@ pub fn workspace_stat_cards(h: &Host, cfg: &Config, width: usize) -> Vec<StyledL
                 Tone::Yellow,
             ));
         }
+    } else if let Some(label) = crate::ext::get().workspace_capacity_label(h) {
+        sub.push(Seg::new(label, Tone::Dim));
     } else {
         sub.push(Seg::new("live capacity", Tone::Dim));
     }
@@ -3688,6 +3741,11 @@ pub fn build(
     stable: &HashSet<CardKey>,
     total_mib: i64,
 ) -> Vec<StyledLine> {
+    if let Some(lines) =
+        crate::ext::get().render_view(view, hosts, cfg, roles, width, sort_free, stable, total_mib)
+    {
+        return lines;
+    }
     let mut lines = match view {
         crate::model::View::All => {
             build_all(hosts, cfg, roles, width, sort_free, stable, total_mib)
@@ -3702,6 +3760,14 @@ pub fn build(
         crate::model::View::Data => build_data(hosts, cfg, roles, width),
         crate::model::View::Net => build_net(hosts, cfg, width),
         crate::model::View::Agent => crate::agent_ui::build_agent(hosts, cfg, width),
+        crate::model::View::Custom(name) => {
+            let mut l = StyledLine::new();
+            l.push(Seg::new(
+                format!("view {name} is not available in this build"),
+                Tone::Yellow,
+            ));
+            vec![l]
+        }
     };
     // A filter that hides everything would otherwise render as an empty
     // screen with no explanation.
@@ -4020,7 +4086,7 @@ mod tests {
     #[test]
     fn stable_card_marker_is_a_shape_cue_without_moving_columns() {
         let h = host("h", &[40960]);
-        let mut line = card_line(&h.gpus[0], 140);
+        let mut line = card_line(&h.gpus[0], 140, false);
         let before = text(&line);
         set_highlight(&mut line, true);
         let after = text(&line);
@@ -4168,7 +4234,7 @@ mod tests {
 
         let mut card = host("x", &[4096]);
         card.gpus[0].util = 0;
-        let line = text(&card_line(&card.gpus[0], 140));
+        let line = text(&card_line(&card.gpus[0], 140, false));
         assert!(!line.contains("full"), "{line}");
     }
 
