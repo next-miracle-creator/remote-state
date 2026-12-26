@@ -7,6 +7,9 @@
 
 use std::path::Path;
 
+use crate::magpie::MagpieSettings;
+use crate::proxy::ProxySettings;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostLayout {
     pub host: String,
@@ -16,20 +19,15 @@ pub struct HostLayout {
     pub paths: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reservation {
-    pub host: String,
-    /// Optional `START/DURATION`, for example `+1h/4h`.
-    pub window: Option<String>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct LocalConfig {
     /// Aliases to show first, in order.
     pub pin: Vec<String>,
     pub layouts: Vec<HostLayout>,
-    /// Hosts with a read-only reservation backend (currently `hpc`).
-    pub reservations: Vec<Reservation>,
+    /// Local reverse-proxy LaunchAgent conventions (`proxy <key> <value>`).
+    pub proxy: ProxySettings,
+    /// Local Magpie tunnel LaunchAgent conventions (`magpie <key> <value>`).
+    pub magpie: MagpieSettings,
 }
 
 impl LocalConfig {
@@ -73,34 +71,25 @@ impl LocalConfig {
                         }
                     }
                 }
-                Some("reservation") | Some("reserve") => {
-                    let Some(host) = it.next().and_then(clean) else {
+                Some("proxy") => {
+                    let (Some(key), Some(value)) = (it.next(), it.next()) else {
                         continue;
                     };
-                    if host.starts_with('-') {
+                    let Some(value) = clean(value) else { continue };
+                    out.proxy.apply(key, &value);
+                }
+                Some("magpie") => {
+                    let (Some(key), Some(value)) = (it.next(), it.next()) else {
                         continue;
-                    }
-                    let mut window = None;
-                    for tok in it {
-                        if tok == "hpc" {
+                    };
+                    if key == "port" {
+                        let Some(port) = it.next().and_then(clean) else {
                             continue;
-                        }
-                        if let Some(v) = tok.strip_prefix("window=") {
-                            if valid_window(v) {
-                                window = Some(v.to_string());
-                            }
-                        }
-                    }
-                    if let Some(existing) = out
-                        .reservations
-                        .iter_mut()
-                        .find(|r| r.host.eq_ignore_ascii_case(&host))
-                    {
-                        if existing.window.is_none() {
-                            existing.window = window;
-                        }
+                        };
+                        out.magpie.apply_port(value, &port);
                     } else {
-                        out.reservations.push(Reservation { host, window });
+                        let Some(value) = clean(value) else { continue };
+                        out.magpie.apply(key, &value);
                     }
                 }
                 Some("layout") => {
@@ -157,31 +146,6 @@ impl LocalConfig {
             .iter()
             .find(|l| l.host.eq_ignore_ascii_case(host))
     }
-
-    #[cfg(test)]
-    pub fn reservation_for(&self, host: &str) -> Option<&Reservation> {
-        self.reservations
-            .iter()
-            .find(|r| r.host.eq_ignore_ascii_case(host))
-    }
-}
-
-/// Only relative `+1h/4h` style windows are accepted here. They contain no
-/// shell metacharacters and are passed to the remote `hpc avail` as two args.
-pub(crate) fn valid_window(s: &str) -> bool {
-    let Some((start, duration)) = s.split_once('/') else {
-        return false;
-    };
-    let start_ok = start.starts_with('+')
-        && start.chars().any(|c| c.is_ascii_digit())
-        && start
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '+' | 'h' | 'm' | 'd'));
-    let duration_ok = duration.chars().any(|c| c.is_ascii_digit())
-        && duration
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, 'h' | 'm' | 'd'));
-    start_ok && duration_ok
 }
 
 fn clean(s: &str) -> Option<String> {
@@ -237,27 +201,40 @@ mod tests {
     }
 
     #[test]
-    fn parses_reservation_backends_and_windows() {
+    fn parses_proxy_service_conventions() {
         let cfg = LocalConfig::parse(
-            "reservation gpu-a hpc window=+1h/4h\n\
-             reservation gpu-b\n\
-             reservation gpu-c window=2026-10-06 14:00/4h\n\
-             reservation gpu-d window=+2h/90m\n",
+            "proxy label com.example.remote_proxy\n\
+             proxy upstream 127.0.0.1:7897\n\
+             proxy port-base 30000\n\
+             proxy remote-env .config/proxy.env\n\
+             proxy label ../escape\n\
+             proxy remote-env ../escape\n\
+             proxy unknown value\n",
         );
-        assert_eq!(cfg.reservations.len(), 4);
-        assert_eq!(
-            cfg.reservation_for("GPU-A").unwrap().window.as_deref(),
-            Some("+1h/4h")
+        assert_eq!(cfg.proxy.label, "com.example.remote_proxy");
+        assert_eq!(cfg.proxy.upstream, "127.0.0.1:7897");
+        assert_eq!(cfg.proxy.port_base, 30000);
+        assert_eq!(cfg.proxy.remote_env, ".config/proxy.env");
+        assert_eq!(LocalConfig::default().proxy, ProxySettings::default());
+    }
+
+    #[test]
+    fn parses_magpie_service_conventions() {
+        let cfg = LocalConfig::parse(
+            "magpie label com.example.remote_magpie\n\
+             magpie upstream 127.0.0.1:3425\n\
+             magpie remote-port 34250\n\
+             magpie port gpu-a 34251\n\
+             magpie label ../escape\n\
+             magpie port -bad 34252\n\
+             magpie unknown value\n",
         );
-        assert!(cfg.reservation_for("gpu-b").unwrap().window.is_none());
-        assert_eq!(
-            cfg.reservation_for("gpu-d").unwrap().window.as_deref(),
-            Some("+2h/90m")
-        );
-        assert!(
-            cfg.reservation_for("gpu-c").unwrap().window.is_none(),
-            "unsafe window is ignored, not executed"
-        );
+        assert_eq!(cfg.magpie.label, "com.example.remote_magpie");
+        assert_eq!(cfg.magpie.upstream, "127.0.0.1:3425");
+        assert_eq!(cfg.magpie.remote_port, 34250);
+        assert_eq!(cfg.magpie.port_for("GPU-A"), 34251);
+        assert_eq!(cfg.magpie.port_for("gpu-b"), 34250);
+        assert_eq!(LocalConfig::default().magpie, MagpieSettings::default());
     }
 
     #[test]

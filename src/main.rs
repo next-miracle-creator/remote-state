@@ -1,18 +1,26 @@
 #![forbid(unsafe_code)]
 
+mod agent;
+mod agent_ops;
+mod agent_ui;
 mod cli;
+mod harness_proxy;
 mod hosts;
 mod json;
 mod local;
+mod magpie;
 mod model;
+mod net;
 mod probe;
+mod proxy;
+mod proxy_ops;
 mod render;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,16 +32,26 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
+use agent::{AgentProbe, AgentState, GatewayKey};
+use agent_ops::{AgentReport, KeyMaterial, SshExec, Step};
+use agent_ui::WorkspaceTab;
 use cli::{ColorMode, Config};
 use local::LocalConfig;
+use magpie::{
+    LocalGateways, MagpieProbe, MagpieState, ProviderCheck, RemoteState as MagpieRemoteState,
+};
 use model::{Host, Roles, View};
+use net::NetChannel;
 use probe::{Outcome, SshOpts};
+use proxy::{Health, LocalService, ProxyCounts, ProxyState, RemoteProbe, RemoteState};
+use proxy_ops::{ActionPlan, NetAction, OpContext, OpKind, OpOutcome};
 use render::{CardKey, StyledLine, Tone};
 
 const NEED_STEP_MIB: i64 = 20 * 1024;
@@ -43,6 +61,12 @@ const STABLE_CYCLES: u32 = 3;
 /// A small luminance step is enough to see the row without drowning the
 /// green/yellow/red status colours that sit on top of it.
 const SELECTION_CONTRAST: f32 = 1.5;
+
+/// Target contrast between the footer hint band and the terminal background.
+/// Deliberately quieter than a selected row: it separates persistent chrome
+/// from the host content without becoming something the eye keeps returning
+/// to.
+const FOOTER_CONTRAST: f32 = 1.16;
 
 type Rgb8 = (u8, u8, u8);
 
@@ -71,31 +95,46 @@ fn contrast_ratio(a: Rgb8, b: Rgb8) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// Selection is a luminance step, not a new hue: blend the terminal background
-/// toward its foreground until the row is just distinguishable. This works for
-/// both dark and light themes and leaves status hues untouched.
-fn selection_fill_rgb(bg: Rgb8, fg: Rgb8) -> Rgb8 {
-    for step in 6..=30 {
+/// Blend the terminal background toward its foreground just enough to reach
+/// `target` contrast. A luminance step, not a new hue, so it works on dark and
+/// light themes and leaves status colours untouched.
+fn contrast_fill_rgb(bg: Rgb8, fg: Rgb8, target: f32, first_step: i32, fallback: f32) -> Rgb8 {
+    for step in first_step..=30 {
         let fill = blend(bg, fg, step as f32 / 100.0);
-        if contrast_ratio(bg, fill) >= SELECTION_CONTRAST {
+        if contrast_ratio(bg, fill) >= target {
             return fill;
         }
     }
-    blend(bg, fg, 0.30)
+    blend(bg, fg, fallback)
 }
 
-/// Ask the terminal for its actual foreground/background. If the terminal does
-/// not answer (old emulator, restricted TTY), the caller falls back to an
-/// underline + marker instead of guessing a fixed background.
-fn selection_fill() -> Option<Color> {
+/// Selection is the stronger luminance step: enough to mark a row without
+/// drowning its status colours.
+fn selection_fill_rgb(bg: Rgb8, fg: Rgb8) -> Rgb8 {
+    contrast_fill_rgb(bg, fg, SELECTION_CONTRAST, 6, 0.30)
+}
+
+/// Footer chrome uses a much quieter step of the same ramp, so the hint/legend
+/// band stays distinct from the body without competing with it.
+fn footer_fill_rgb(bg: Rgb8, fg: Rgb8) -> Rgb8 {
+    contrast_fill_rgb(bg, fg, FOOTER_CONTRAST, 2, 0.08)
+}
+
+/// Ask the terminal for its actual foreground/background once at startup and
+/// derive both the selected-row fill and the footer band from it. If the
+/// terminal does not answer (old emulator, restricted TTY), both are `None`:
+/// selection falls back to underline + marker and the footer keeps the plain
+/// terminal background instead of guessing fixed colours.
+fn theme_fills() -> Option<(Color, Color)> {
     let mut opts = terminal_colorsaurus::QueryOptions::default();
     opts.timeout = Duration::from_millis(400);
     let palette = terminal_colorsaurus::color_palette(opts).ok()?;
-    let fill = selection_fill_rgb(
-        palette.background.scale_to_8bit(),
-        palette.foreground.scale_to_8bit(),
-    );
-    Some(Color::Rgb(fill.0, fill.1, fill.2))
+    let bg = palette.background.scale_to_8bit();
+    let fg = palette.foreground.scale_to_8bit();
+    let selection = selection_fill_rgb(bg, fg);
+    let footer = footer_fill_rgb(bg, fg);
+    let c = |rgb: Rgb8| Color::Rgb(rgb.0, rgb.1, rgb.2);
+    Some((c(selection), c(footer)))
 }
 
 /// Cap the number of probes in flight so opening the tool does not burst every
@@ -109,6 +148,63 @@ const PROBE_STAGGER_CAP_MS: u64 = 1200;
 const IDLE_AFTER_SECS: u64 = 90;
 const IDLE_INTERVAL_CAP_SECS: u64 = 30;
 const OFFLINE_BACKOFF_CAP_SECS: u64 = 300;
+
+/// Create a fresh, private (0700) ControlMaster socket directory under /tmp.
+/// The unique name plus exclusive create avoids reusing a stale or
+/// attacker-planted path; a failure simply means probes run without a shared
+/// master instead of using an unsafe directory.
+fn create_control_dir() -> Option<(PathBuf, PathBuf)> {
+    // Unix socket paths are capped near 104 bytes; TMPDIR on macOS is far
+    // too long for ControlPath=%C, so use /tmp.
+    let root = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..32u32 {
+        let dir = root.join(format!(
+            "rs-{}-{:x}-{:x}",
+            std::process::id(),
+            nanos,
+            attempt
+        ));
+        let created = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {
+                        match std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        {
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&dir)
+            }
+        };
+        match created {
+            Ok(()) => return Some((dir.join("%C"), dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+        }
+    }
+    None
+}
 
 fn main() {
     let cfg = match Config::parse() {
@@ -158,37 +254,26 @@ fn run(mut cfg: Config) -> Result<i32, String> {
     let roles = Roles::load(&cfg.roles_file);
     let width = term_width(&cfg);
 
-    // Watch mode: shared ControlMaster sockets, cleaned up on exit.
-    let ctrl = if cfg.watch && cfg.view != View::When {
-        // Unix socket paths are capped near 104 bytes; TMPDIR on macOS is far
-        // too long for ControlPath=%C, so use /tmp.
-        let root = if cfg!(unix) {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = root.join(format!("rs-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        Some((dir.join("%C"), dir))
+    // Watch mode: shared ControlMaster sockets in a private unique directory,
+    // cleaned up on exit. If the private directory cannot be created, probes
+    // still run without multiplexing.
+    let ctrl = if cfg.watch {
+        create_control_dir()
     } else {
         None
     };
     // Only collect what the active view renders. JSON always carries all
-    // sections, so it asks for everything.
-    let want_disk = cfg.json
-        || !matches!(
-            cfg.view,
-            View::Gpu | View::Free | View::Reserve | View::When
-        );
-    let want_gpu = cfg.json || cfg.view != View::Data;
-    let want_procs = cfg.json
-        || (matches!(cfg.view, View::All | View::Gpu | View::Reserve) && (cfg.top || cfg.procs));
-    let want_mem = cfg.json || cfg.show_ram;
+    // sections, so it asks for everything. The net view only runs its own
+    // read-only proxy check instead of the GPU/disk probe.
+    let net_view = cfg.view == View::Net && !cfg.check;
+    let agent_view = cfg.view == View::Agent && !cfg.check;
+    let local_view = net_view || agent_view;
+    let want_disk = !local_view
+        && (cfg.json || !matches!(cfg.view, View::Gpu | View::Free | View::Net | View::Agent));
+    let want_gpu = !local_view && (cfg.json || cfg.view != View::Data);
+    let want_procs = !local_view
+        && (cfg.json || (matches!(cfg.view, View::All | View::Gpu) && (cfg.top || cfg.procs)));
+    let want_mem = !local_view && (cfg.json || cfg.show_ram);
     let opts = SshOpts {
         ssh: cfg.ssh.clone(),
         connect_timeout: cfg.connect_timeout,
@@ -198,21 +283,66 @@ fn run(mut cfg: Config) -> Result<i32, String> {
         gpu: want_gpu,
         procs: want_procs,
         mem: want_mem,
-        reservations: cfg.local.reservations.clone(),
-        // The planning view asks the backend about every generated window in
-        // one session; the other views keep the single configured window.
-        hpc_windows: if cfg.view == View::When {
-            cfg.when_windows()
-        } else {
-            Vec::new()
-        },
-        hpc_extra: cfg.view != View::When,
     };
 
-    let result = if cfg.json {
-        let hosts = collect_once(&names, &opts, want_disk, &cfg.local);
+    if view_shows_proxy(cfg.view) && !cfg.watch {
+        cfg.net_gateways = magpie::check_local_gateways(&cfg.local.proxy, &cfg.local.magpie);
+    }
+
+    let result = if net_view && !cfg.watch {
+        // `net` has no GPU/disk work: local plist/launchd state plus one
+        // baseline read-only proxy probe per installed service.
+        let hosts = collect_net_once(&names, &cfg, &opts);
+        if cfg.json {
+            let hosts = filtered_hosts(&hosts, &cfg);
+            println!(
+                "{}",
+                json::render(
+                    &hosts,
+                    &roles,
+                    &cfg.local.proxy,
+                    &cfg.local.magpie,
+                    &cfg.net_gateways
+                )
+            );
+        } else {
+            print_plain(&cfg, &hosts, &roles, width, color);
+        }
+        Ok(0)
+    } else if agent_view && !cfg.watch {
+        // `agent` is also local state plus read-only Magpie probes; no GPU or
+        // disk work is needed for a one-shot snapshot.
+        let hosts = collect_agent_once(&names, &cfg, &opts);
+        if cfg.json {
+            let hosts = filtered_hosts(&hosts, &cfg);
+            println!(
+                "{}",
+                json::render(
+                    &hosts,
+                    &roles,
+                    &cfg.local.proxy,
+                    &cfg.local.magpie,
+                    &cfg.net_gateways
+                )
+            );
+        } else {
+            print_plain(&cfg, &hosts, &roles, width, color);
+        }
+        Ok(0)
+    } else if cfg.json {
+        let mut hosts = collect_once(&names, &opts, want_disk, &cfg.local);
+        attach_net_once(&mut hosts, &cfg, &opts);
         let hosts = filtered_hosts(&hosts, &cfg);
-        println!("{}", json::render(&hosts, &roles));
+        println!(
+            "{}",
+            json::render(
+                &hosts,
+                &roles,
+                &cfg.local.proxy,
+                &cfg.local.magpie,
+                &cfg.net_gateways
+            )
+        );
         if cfg.check {
             Ok(if check_verdict(&cfg, &hosts)?.fits {
                 0
@@ -229,12 +359,13 @@ fn run(mut cfg: Config) -> Result<i32, String> {
             println!("{}", verdict.text);
         }
         Ok(if verdict.fits { 0 } else { 1 })
-    } else if cfg.watch && cfg.view != View::When {
-        // `when` is a one-shot planning scan: refreshing dozens of future
-        // windows every few seconds would hammer the backend for no benefit.
+    } else if cfg.watch {
         run_watch(&cfg, &names, &roles, &opts).map(|_| 0)
     } else {
-        let hosts = collect_once(&names, &opts, want_disk, &cfg.local);
+        let mut hosts = collect_once(&names, &opts, want_disk, &cfg.local);
+        if view_shows_proxy(cfg.view) {
+            attach_net_once(&mut hosts, &cfg, &opts);
+        }
         print_plain(&cfg, &hosts, &roles, width, color);
         Ok(0)
     };
@@ -291,7 +422,6 @@ fn apply(host: &mut Host, o: Outcome) {
         host.info = o.info;
         host.gpus = o.gpus;
         host.procs = o.procs;
-        host.hpc = o.hpc;
         host.sampled_at = Some(Instant::now());
         if o.disk_fetched {
             host.fs = o.fs;
@@ -304,6 +434,263 @@ fn apply(host: &mut Host, o: Outcome) {
     } else {
         host.mark_offline(o.error.unwrap_or_else(|| "unreachable".into()));
     }
+}
+
+fn view_shows_proxy(view: View) -> bool {
+    matches!(view, View::All | View::Gpu | View::Net | View::Agent)
+}
+
+struct ProbeReq {
+    idx: usize,
+    alias: String,
+    proxy_token: Option<u32>,
+    magpie_token: Option<u32>,
+    proxy_port: Option<u16>,
+    magpie_port: u16,
+}
+
+struct ProbeResult {
+    idx: usize,
+    proxy_token: Option<u32>,
+    magpie_token: Option<u32>,
+    proxy: RemoteProbe,
+    magpie: MagpieProbe,
+    at: String,
+}
+
+/// Run the combined read-only proxy + Magpie probe for one-shot snapshots with
+/// the same concurrency cap as the regular collector. One SSH session per host
+/// covers both channels.
+fn probe_net_batch(
+    reqs: Vec<ProbeReq>,
+    opts: &SshOpts,
+    remote_env: &str,
+    magpie_upstream_port: u16,
+) -> Vec<ProbeResult> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    let workers = reqs.len().min(MAX_CONCURRENT_PROBES);
+    let queue = Arc::new(Mutex::new(VecDeque::from(reqs)));
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        let opts = opts.clone();
+        let remote_env = remote_env.to_string();
+        std::thread::spawn(move || loop {
+            let req = queue.lock().ok().and_then(|mut q| q.pop_front());
+            let Some(req) = req else { break };
+            let (proxy, magpie) = magpie::probe_net_remote(
+                &req.alias,
+                &opts,
+                &remote_env,
+                req.proxy_port,
+                req.magpie_port,
+                magpie_upstream_port,
+            );
+            let at = chrono::Local::now().format("%H:%M:%S").to_string();
+            let _ = tx.send(ProbeResult {
+                idx: req.idx,
+                proxy_token: req.proxy_token,
+                magpie_token: req.magpie_token,
+                proxy,
+                magpie,
+                at,
+            });
+        });
+    }
+    drop(tx);
+    rx.iter().collect()
+}
+
+/// Local LaunchAgent state for both channels on every host, plus one baseline
+/// combined read-only check for each installed service (running or stopped).
+/// Stopped services are checked too because an older remote tunnel can still
+/// make the channel work. Used by one-shot `--once`/piped/JSON runs.
+fn attach_net_once(hosts: &mut [Host], cfg: &Config, opts: &SshOpts) {
+    let proxy_settings = &cfg.local.proxy;
+    let magpie_settings = &cfg.local.magpie;
+    let names: Vec<String> = hosts.iter().map(|h| h.alias.clone()).collect();
+    let proxy_locals = proxy::scan_local(&names, proxy_settings);
+    let magpie_locals = magpie::scan_local(&names, magpie_settings);
+    for ((h, proxy_local), magpie_local) in hosts.iter_mut().zip(proxy_locals).zip(magpie_locals) {
+        h.proxy = Some(ProxyState::new(proxy_local));
+        h.magpie = Some(MagpieState::new(magpie_local));
+    }
+    let mut reqs = Vec::new();
+    for (idx, h) in hosts.iter().enumerate() {
+        let proxy_token = h.proxy.as_ref().and_then(|st| st.local.probe_token());
+        let magpie_token = h.magpie.as_ref().and_then(|st| st.local.probe_token());
+        if proxy_token.is_none() && magpie_token.is_none() {
+            continue;
+        }
+        let proxy_port = h.proxy.as_ref().and_then(|st| st.local.port());
+        let magpie_port = h
+            .magpie
+            .as_ref()
+            .map(|st| st.tunnel_port(magpie_settings, &h.alias))
+            .unwrap_or_else(|| magpie_settings.port_for(&h.alias));
+        reqs.push(ProbeReq {
+            idx,
+            alias: h.alias.clone(),
+            proxy_token,
+            magpie_token,
+            proxy_port,
+            magpie_port,
+        });
+    }
+    let upstream_port = magpie_settings.upstream_port().unwrap_or(3425);
+    let results = probe_net_batch(reqs, opts, &proxy_settings.remote_env, upstream_port);
+    for result in results {
+        if let Some(h) = hosts.get_mut(result.idx) {
+            if let Some(token) = result.proxy_token {
+                apply_proxy_remote(h, token, result.proxy, result.at.clone());
+            }
+            if let Some(token) = result.magpie_token {
+                apply_magpie_remote(h, token, result.magpie, result.at);
+            }
+        }
+    }
+}
+
+/// One-shot `net` snapshot: no GPU/disk SSH probe, only the local service scan
+/// and the read-only proxy check.
+fn collect_net_once(names: &[String], cfg: &Config, opts: &SshOpts) -> Vec<Host> {
+    let mut hosts: Vec<Host> = names
+        .iter()
+        .map(|n| {
+            let mut h = Host::new(n.clone());
+            h.layout = cfg.local.layout_for(n).cloned();
+            h
+        })
+        .collect();
+    attach_net_once(&mut hosts, cfg, opts);
+    hosts
+}
+
+/// One-shot `agent` snapshot: local service state (so the proxy route is
+/// known) plus one read-only Magpie/agent probe per host.
+fn collect_agent_once(names: &[String], cfg: &Config, opts: &SshOpts) -> Vec<Host> {
+    let mut hosts: Vec<Host> = names
+        .iter()
+        .map(|n| {
+            let mut h = Host::new(n.clone());
+            h.layout = cfg.local.layout_for(n).cloned();
+            h.agent = Some(AgentState::new());
+            h
+        })
+        .collect();
+    attach_net_once(&mut hosts, cfg, opts);
+    let upstream_port = cfg.local.magpie.upstream_port().unwrap_or(3425);
+    let mut handles = Vec::new();
+    for (i, h) in hosts.iter().enumerate() {
+        let alias = h.alias.clone();
+        let opts = opts.clone();
+        let port = h
+            .magpie
+            .as_ref()
+            .map(|m| m.tunnel_port(&cfg.local.magpie, &alias))
+            .unwrap_or_else(|| cfg.local.magpie.port_for(&alias));
+        handles.push((
+            i,
+            std::thread::spawn(move || agent::probe_remote(&alias, &opts, port, upstream_port)),
+        ));
+    }
+    for (i, handle) in handles {
+        if let Ok(probe) = handle.join() {
+            if let Some(st) = hosts[i].agent.as_mut() {
+                st.last = Some(probe);
+                st.checked_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                st.checking = false;
+            }
+        }
+    }
+    hosts
+}
+
+/// Apply a local LaunchAgent state update. A changed probe identity (PID for a
+/// running service, 0 for a stopped one, none for missing) invalidates the
+/// previous reachability result instead of showing it as current. A stopped
+/// service keeps its key across rescans so an old tunnel's passing result can
+/// be preserved while a manual recheck is in flight.
+fn apply_proxy_local(host: &mut Host, local: LocalService) {
+    let Some(st) = host.proxy.as_mut() else {
+        host.proxy = Some(ProxyState::new(local));
+        return;
+    };
+    let same_state =
+        st.local.probe_token().is_some() && st.local.probe_token() == local.probe_token();
+    st.local = local;
+    if !same_state {
+        st.remote = RemoteState::default();
+    }
+}
+
+fn apply_proxy_checking(host: &mut Host, token: u32) {
+    if let Some(st) = host.proxy.as_mut() {
+        if st.local.matches_probe_token(token) {
+            st.remote.checking = true;
+        }
+    }
+}
+
+fn apply_proxy_remote(host: &mut Host, token: u32, probe: RemoteProbe, at: String) {
+    if let Some(st) = host.proxy.as_mut() {
+        if st.local.matches_probe_token(token) {
+            st.remote.last = Some(probe);
+            st.remote.checked_at = Some(at);
+            st.remote.checking = false;
+        }
+    }
+}
+
+fn apply_magpie_local(host: &mut Host, local: LocalService) {
+    let Some(st) = host.magpie.as_mut() else {
+        host.magpie = Some(MagpieState::new(local));
+        return;
+    };
+    let same_state =
+        st.local.probe_token().is_some() && st.local.probe_token() == local.probe_token();
+    st.local = local;
+    if !same_state {
+        st.remote = MagpieRemoteState::default();
+    }
+}
+
+fn apply_magpie_checking(host: &mut Host, token: u32) {
+    if let Some(st) = host.magpie.as_mut() {
+        if st.local.matches_probe_token(token) {
+            st.remote.checking = true;
+        }
+    }
+}
+
+fn apply_magpie_remote(host: &mut Host, token: u32, probe: MagpieProbe, at: String) {
+    if let Some(st) = host.magpie.as_mut() {
+        if st.local.matches_probe_token(token) {
+            st.remote.last = Some(probe);
+            st.remote.checked_at = Some(at);
+            st.remote.checking = false;
+        }
+    }
+}
+
+fn visible_proxy_counts(cfg: &Config, hosts: &[Host]) -> ProxyCounts {
+    let settings = &cfg.local.proxy;
+    let mut counts = ProxyCounts::default();
+    for h in hosts
+        .iter()
+        .filter(|h| model::host_visible(h, &cfg.filter, &cfg.exclude))
+    {
+        let health = h
+            .proxy
+            .as_ref()
+            .map(|p| p.health(settings))
+            .unwrap_or(Health::Missing);
+        counts.add(health);
+    }
+    counts
 }
 
 fn filtered_hosts(hosts: &[Host], cfg: &Config) -> Vec<Host> {
@@ -418,7 +805,102 @@ fn check_verdict(cfg: &Config, hosts: &[Host]) -> Result<Verdict, String> {
     })
 }
 
+fn push_health_counts(line: &mut StyledLine, label: &str, counts: ProxyCounts) {
+    line.push(render::Seg::new("  ·  ", Tone::Faint));
+    line.push(render::Seg::new(format!("{label} "), Tone::Dim));
+    let items: [(String, Tone); 6] = [
+        (format!("ok {}", counts.ok), Tone::Green),
+        (format!("warn {}", counts.warn), Tone::Yellow),
+        (format!("fail {}", counts.fail), Tone::Red),
+        (format!("unchecked {}", counts.unchecked), Tone::Dim),
+        (format!("stopped {}", counts.stopped), Tone::Dim),
+        (format!("none {}", counts.missing), Tone::Dim),
+    ];
+    let mut first = true;
+    for (i, (text, tone)) in items.into_iter().enumerate() {
+        let show = i < 3
+            || counts.unchecked + counts.stopped + counts.missing > 0 && {
+                match i {
+                    3 => counts.unchecked > 0,
+                    4 => counts.stopped > 0,
+                    5 => counts.missing > 0,
+                    _ => false,
+                }
+            };
+        if !show {
+            continue;
+        }
+        if !first {
+            line.push(render::Seg::new(" ", Tone::Faint));
+        }
+        first = false;
+        let tone = if i >= 3 { Tone::Dim } else { tone };
+        line.push(render::Seg::new(text, tone));
+    }
+}
+
+fn net_title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
+    let visible: Vec<&Host> = hosts
+        .iter()
+        .filter(|h| model::host_visible(h, &cfg.filter, &cfg.exclude))
+        .collect();
+    let mut counts = ProxyCounts::default();
+    let proxy_settings = &cfg.local.proxy;
+    let mut magpie_counts = ProxyCounts::default();
+    for h in &visible {
+        let health = h
+            .proxy
+            .as_ref()
+            .map(|p| p.health(proxy_settings))
+            .unwrap_or(Health::Missing);
+        counts.add(health);
+        let mhealth = h
+            .magpie
+            .as_ref()
+            .map(|m| m.health(&cfg.local.magpie, &h.alias))
+            .unwrap_or(Health::Missing);
+        magpie_counts.add(mhealth);
+    }
+    let mut line = StyledLine::new();
+    line.push(render::Seg::new(&cfg.prog, Tone::Bold));
+    line.push(render::Seg::new(
+        format!("  {}", chrono::Local::now().format("%H:%M:%S")),
+        Tone::Dim,
+    ));
+    push_health_counts(&mut line, "proxy", counts);
+    push_health_counts(&mut line, "magpie", magpie_counts);
+    if let Some(p) = cfg.filter.as_deref().filter(|p| !p.trim().is_empty()) {
+        line.push(render::Seg::new(format!("  · filter \"{p}\""), Tone::Dim));
+    }
+    if !cfg.exclude.is_empty() {
+        line.push(render::Seg::new(
+            format!("  · hide \"{}\"", cfg.exclude.join(",")),
+            Tone::Dim,
+        ));
+    }
+    if cfg.watch {
+        let optional = line.segs.len();
+        line.push(render::Seg::new(
+            "  ↑↓ select · i/s/u action · r recheck · q quit",
+            Tone::Dim,
+        ));
+        let mut total: usize = line.segs.iter().map(render::Seg::width).sum();
+        while total > width && line.segs.len() > optional {
+            if let Some(s) = line.segs.pop() {
+                total = total.saturating_sub(s.width());
+            }
+        }
+    }
+    line
+}
+
 fn title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
+    if cfg.view == View::Net {
+        return net_title_line(cfg, hosts, width);
+    }
+    if cfg.view == View::Agent {
+        return agent_title_line(cfg, hosts, width);
+    }
     let visible: Vec<&Host> = hosts
         .iter()
         .filter(|h| model::host_visible(h, &cfg.filter, &cfg.exclude))
@@ -484,15 +966,12 @@ fn title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
     }
     let optional_start = line.segs.len();
     if cfg.watch {
-        let idle = cfg
-            .interval
-            .saturating_mul(3)
-            .min(IDLE_INTERVAL_CAP_SECS)
-            .max(cfg.interval);
-        let cadence = if idle > cfg.interval {
-            format!("  every {}s (idle {}s)", cfg.interval, idle)
+        let base = cfg.probe_interval_secs();
+        let idle = base.saturating_mul(3).min(IDLE_INTERVAL_CAP_SECS).max(base);
+        let cadence = if idle > base {
+            format!("  every {base}s (idle {idle}s)")
         } else {
-            format!("  every {}s", cfg.interval)
+            format!("  every {base}s")
         };
         line.push(render::Seg::new(cadence, Tone::Dim));
         line.push(render::Seg::new("  r refresh  q quit", Tone::Dim));
@@ -542,15 +1021,222 @@ fn print_plain(cfg: &Config, hosts: &[Host], roles: &Roles, width: usize, color:
     ) {
         let _ = writeln!(w, "{}", render::to_ansi(&line, color));
     }
-    if !cfg.quiet && matches!(cfg.view, View::All | View::Gpu | View::Free) && width >= 80 {
-        let _ = writeln!(w, "\n{}", render::to_ansi(&render::color_legend(), color));
+    let legend = match cfg.view {
+        View::All | View::Gpu | View::Free if width >= 80 => Some(render::color_legend()),
+        View::Net if width >= 80 => Some(render::proxy_legend()),
+        View::Agent if width >= 80 => Some(agent_ui::agent_legend_for(width)),
+        _ => None,
+    };
+    if !cfg.quiet {
+        if let Some(legend) = legend {
+            let _ = writeln!(w, "\n{}", render::to_ansi(&legend, color));
+        }
     }
 }
 
 // ------------------------------------------------------------------- watch --
 
+/// Where a host probe result came from. While a host workspace is open its
+/// single-host full probe is authoritative; the background collector keeps
+/// refreshing every other host but must not overwrite the inspected one with
+/// a partial (view-specific) sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeSource {
+    Collector,
+    Direct,
+}
+
 enum Msg {
-    Host(usize, Outcome),
+    Host(usize, Box<Outcome>, ProbeSource),
+    LocalGateways(Box<LocalGateways>),
+    ProxyLocal(usize, u64, Box<LocalService>),
+    ProxyCheck(usize, u64, u32),
+    ProxyRemote(usize, u64, u32, Box<RemoteProbe>, String),
+    MagpieLocal(usize, u64, Box<LocalService>),
+    MagpieCheck(usize, u64, u32),
+    MagpieRemote(usize, u64, u32, Box<MagpieProbe>, String),
+    NetOpDone(Box<OpOutcome>),
+    AgentRemote(usize, u64, Box<AgentProbe>, String),
+    AgentChecking(usize, u64, bool),
+    AgentKeysLoaded(Result<Vec<GatewayKey>, String>),
+    AgentKeyRemoved(Result<(), String>),
+    AgentProgress(usize, String),
+    AgentDone(
+        usize,
+        AgentJobKind,
+        Box<AgentReport>,
+        Option<Box<OpOutcome>>,
+        Option<Box<AgentProbe>>,
+        Option<PendingKey>,
+    ),
+    HarnessProxyProbe(usize, u64, Box<harness_proxy::HarnessProxyProbe>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentJobKind {
+    Apply,
+    Update,
+    HarnessProxy,
+}
+
+impl AgentJobKind {
+    fn verb(self) -> &'static str {
+        match self {
+            AgentJobKind::Apply => "apply",
+            AgentJobKind::Update => "update Magpie",
+            AgentJobKind::HarnessProxy => "harness proxy",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum KeySpec {
+    /// Create a gateway key with this name on this Mac, then send its secret
+    /// to the remote provider over stdin.
+    Create { name: String },
+    /// A local key created by an earlier failed Apply. Its secret is retained
+    /// in memory so retry reuses it instead of creating an orphan key.
+    Created { secret: String },
+    /// Reuse an existing local key; Magpie cannot reveal the secret, so the
+    /// user pasted it.
+    Existing { secret: String },
+}
+
+/// In-memory key selection. The secret is never rendered, logged or put in a
+/// report; `label` is the only display string.
+#[derive(Clone)]
+struct PendingKey {
+    label: String,
+    spec: KeySpec,
+}
+
+#[derive(Clone, Debug)]
+struct AgentWorkspace {
+    idx: usize,
+    tab: WorkspaceTab,
+    selected_agent: usize,
+    selected_channel: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyMenuStage {
+    List,
+    CustomName,
+    PasteSecret,
+    ConfirmRemove,
+}
+
+struct AgentKeyMenu {
+    then_apply: bool,
+    stage: KeyMenuStage,
+    selected: usize,
+    custom_input: String,
+    secret_input: String,
+    existing_label: String,
+    keys: Vec<GatewayKey>,
+    loading: bool,
+    error: Option<String>,
+    info: Option<String>,
+    remove_target: Option<GatewayKey>,
+    removing: bool,
+}
+
+struct AgentModelPicker {
+    agent_id: String,
+    agent_name: String,
+    selected: usize,
+}
+
+struct AgentConfirm {
+    idx: usize,
+    install_proxy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HarnessProxyPanel {
+    idx: usize,
+    alias: String,
+    loading: bool,
+    probe: Option<harness_proxy::HarnessProxyProbe>,
+    set: HashSet<String>,
+    remove: HashSet<String>,
+    selected: usize,
+    request_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+struct HarnessProxyConfirm {
+    idx: usize,
+    alias: String,
+    set: Vec<String>,
+    remove: Vec<String>,
+    port: Option<u16>,
+    port_source: String,
+    probe: harness_proxy::HarnessProxyProbe,
+    restart_codex_daemon: bool,
+    proxy_env_rel: String,
+    local_hint: Option<u16>,
+}
+
+#[derive(Clone, Debug)]
+struct HarnessProxyJob {
+    set: Vec<String>,
+    remove: Vec<String>,
+    port: Option<u16>,
+    local_hint: Option<u16>,
+    restart_codex_daemon: bool,
+}
+
+struct AgentTuiConfirm {
+    alias: String,
+    program: Option<String>,
+    proxy_port: Option<u16>,
+}
+
+struct AgentUpdateConfirm {
+    idx: usize,
+    alias: String,
+}
+
+struct TuiRequest {
+    alias: String,
+    program: Option<String>,
+    proxy_port: Option<u16>,
+}
+
+struct PendingAgentJob {
+    idx: usize,
+    kind: AgentJobKind,
+    install_proxy: bool,
+    harness: Option<HarnessProxyJob>,
+}
+
+struct AgentBusy {
+    idx: usize,
+    alias: String,
+    kind: AgentJobKind,
+    started: Instant,
+    progress: String,
+    history: Vec<String>,
+    /// Ctrl-C while busy asks the worker to kill its current SSH child and
+    /// skip later steps; the report then lists what ran and what was skipped.
+    cancel: Arc<AtomicBool>,
+}
+
+struct NetConfirm {
+    idx: usize,
+    channel: NetChannel,
+    alias: String,
+    action: NetAction,
+    plan: ActionPlan,
+}
+
+struct NetBusy {
+    idx: usize,
+    channel: NetChannel,
+    alias: String,
+    action: NetAction,
+    started: Instant,
 }
 
 struct App<'a> {
@@ -572,7 +1258,63 @@ struct App<'a> {
     stable: HashSet<CardKey>,
     /// Theme-derived selected-row fill; `None` falls back to underline.
     highlight_bg: Option<Color>,
-    notice: Option<(String, Tone, Instant)>,
+    /// Theme-derived footer hint/legend background; `None` keeps the terminal
+    /// background.
+    footer_bg: Option<Color>,
+    notice: Option<(String, Tone, Instant, Duration)>,
+    /// Selected visible `(host, channel)` row in the `net` view: each visible
+    /// host occupies two consecutive rows (proxy, then magpie).
+    net_selected: usize,
+    net_confirm: Option<NetConfirm>,
+    net_busy: Option<NetBusy>,
+    /// Confirmed action waiting for the watch loop to spawn:
+    /// `(host index, channel, action)`.
+    pending_op: Option<(usize, NetChannel, NetAction)>,
+    opts: SshOpts,
+    /// Monotonic sequence for net-thread messages, used to discard results
+    /// started before an explicit action completed on that channel.
+    proxy_seq: Arc<AtomicU64>,
+    /// Minimum net message sequence accepted per host and channel.
+    proxy_min_seq: Vec<[u64; 2]>,
+    /// Selected visible host index in the agent board.
+    agent_selected: usize,
+    workspace: Option<AgentWorkspace>,
+    /// On-demand full host-model probes launched from the workspace (GPU,
+    /// memory, processes and disk). In the agent view this is the only
+    /// resource source; in other views the collector skips the inspected host
+    /// while its workspace is open.
+    workspace_probe_inflight: Vec<bool>,
+    workspace_probe_due: bool,
+    workspace_probe_last: Option<Instant>,
+    /// Agent probes are fetched on demand when a workspace is opened outside
+    /// the agent view (where the agent watch thread runs for every host).
+    workspace_agent_inflight: Vec<bool>,
+    workspace_agent_due: bool,
+    /// Host index the background collector should skip while its workspace is
+    /// open, or `usize::MAX` when no workspace is open.
+    workspace_skip: Arc<AtomicUsize>,
+    agent_checked: HashSet<String>,
+    agent_models: HashMap<String, String>,
+    agent_key: Option<PendingKey>,
+    agent_key_menu: Option<AgentKeyMenu>,
+    agent_model_picker: Option<AgentModelPicker>,
+    agent_confirm: Option<AgentConfirm>,
+    agent_tui_confirm: Option<AgentTuiConfirm>,
+    agent_update_confirm: Option<AgentUpdateConfirm>,
+    agent_report: Option<AgentReport>,
+    agent_busy: Option<AgentBusy>,
+    harness_proxy_panel: Option<HarnessProxyPanel>,
+    harness_proxy_confirm: Option<HarnessProxyConfirm>,
+    harness_req_seq: u64,
+    pending_agent: Option<PendingAgentJob>,
+    tui_request: Option<TuiRequest>,
+    /// Monotonic sequence for agent probes, used to discard stale checks after
+    /// an operation returns a fresh probe.
+    agent_seq: Arc<AtomicU64>,
+    agent_min_seq: Vec<u64>,
+    /// Selected visible host in the host-resource views (all/gpu).
+    host_selected: usize,
+    host_scroll: bool,
 }
 
 fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> Result<(), String> {
@@ -580,7 +1322,29 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
     let stop = Arc::new(AtomicBool::new(false));
     let last_input = Arc::new(Mutex::new(Instant::now()));
     let force_refresh = Arc::new(AtomicBool::new(false));
-    let collector = {
+    let proxy_refresh = Arc::new(AtomicBool::new(false));
+    let agent_refresh = Arc::new(AtomicBool::new(false));
+    // Read local LaunchAgent state and check the two Mac-side gateways once
+    // for both the initial frame and the watch thread. Later rescans happen
+    // only when `r` is pressed.
+    let (initial_proxies, initial_magpies, initial_gateways) = if view_shows_proxy(cfg.view) {
+        (
+            Some(proxy::scan_local(names, &cfg.local.proxy)),
+            Some(magpie::scan_local(names, &cfg.local.magpie)),
+            Some(magpie::check_local_gateways(
+                &cfg.local.proxy,
+                &cfg.local.magpie,
+            )),
+        )
+    } else {
+        (None, None, None)
+    };
+    let workspace_skip = Arc::new(AtomicUsize::new(usize::MAX));
+    let collector = if matches!(cfg.view, View::Net | View::Agent) {
+        // The net and agent views never run the GPU/disk SSH probe; local
+        // service state plus their on-demand read-only checks are enough.
+        None
+    } else {
         let tx = tx.clone();
         let names: Vec<String> = names.to_vec();
         let opts = opts.clone();
@@ -588,9 +1352,73 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
         let stop = stop.clone();
         let last_input = last_input.clone();
         let force_refresh = force_refresh.clone();
-        std::thread::spawn(move || {
-            collector(&cfg, &names, &opts, tx, stop, last_input, force_refresh)
-        })
+        let workspace_skip = workspace_skip.clone();
+        Some(std::thread::spawn(move || {
+            collector(
+                &cfg,
+                &names,
+                &opts,
+                tx,
+                stop,
+                last_input,
+                force_refresh,
+                workspace_skip,
+            )
+        }))
+    };
+    let proxy_seq = Arc::new(AtomicU64::new(0));
+    let agent_seq = Arc::new(AtomicU64::new(0));
+    let agent_thread = if cfg.view == View::Agent {
+        let tx = tx.clone();
+        let names: Vec<String> = names.to_vec();
+        let opts = opts.clone();
+        let cfg = cfg.clone();
+        let stop = stop.clone();
+        let agent_refresh = agent_refresh.clone();
+        let agent_seq = agent_seq.clone();
+        let initial_magpies = initial_magpies.clone().unwrap_or_default();
+        Some(std::thread::spawn(move || {
+            agent_watch_thread(
+                &cfg,
+                &names,
+                initial_magpies,
+                &opts,
+                tx,
+                stop,
+                agent_refresh,
+                agent_seq,
+            )
+        }))
+    } else {
+        None
+    };
+    let net_thread = if view_shows_proxy(cfg.view) {
+        let tx = tx.clone();
+        let names: Vec<String> = names.to_vec();
+        let opts = opts.clone();
+        let cfg = cfg.clone();
+        let stop = stop.clone();
+        let proxy_refresh = proxy_refresh.clone();
+        let proxy_seq = proxy_seq.clone();
+        let initial_proxies = initial_proxies.clone().unwrap_or_default();
+        let initial_magpies = initial_magpies.clone().unwrap_or_default();
+        let initial_gateways = initial_gateways.clone().unwrap_or_default();
+        Some(std::thread::spawn(move || {
+            net_watch_thread(
+                &cfg,
+                &names,
+                initial_proxies,
+                initial_magpies,
+                initial_gateways,
+                &opts,
+                tx,
+                stop,
+                proxy_refresh,
+                proxy_seq,
+            )
+        }))
+    } else {
+        None
     };
 
     let default_hook = std::panic::take_hook();
@@ -601,7 +1429,10 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
     }));
 
     // Query before entering raw mode; the crate restores the terminal itself.
-    let highlight_bg = selection_fill();
+    let (highlight_bg, footer_bg) = match theme_fills() {
+        Some((selection, footer)) => (Some(selection), Some(footer)),
+        None => (None, None),
+    };
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
@@ -618,13 +1449,27 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
         } else {
             NEED_STEP_MIB
         });
+    let mut app_cfg = cfg.clone();
+    if let Some(g) = &initial_gateways {
+        app_cfg.net_gateways = g.clone();
+    }
     let mut app = App {
-        cfg: cfg.clone(),
+        cfg: app_cfg,
         hosts: names
             .iter()
-            .map(|n| {
+            .enumerate()
+            .map(|(i, n)| {
                 let mut h = Host::new(n.clone());
                 h.layout = cfg.local.layout_for(n).cloned();
+                if let Some(proxies) = &initial_proxies {
+                    h.proxy = proxies.get(i).cloned().map(ProxyState::new);
+                }
+                if let Some(magpies) = &initial_magpies {
+                    h.magpie = magpies.get(i).cloned().map(MagpieState::new);
+                }
+                if cfg.view == View::Agent {
+                    h.agent = Some(AgentState::new());
+                }
                 h
             })
             .collect(),
@@ -638,22 +1483,68 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
         samples: HashMap::new(),
         stable: HashSet::new(),
         highlight_bg,
+        footer_bg,
         notice: None,
+        net_selected: 0,
+        net_confirm: None,
+        net_busy: None,
+        pending_op: None,
+        opts: opts.clone(),
+        proxy_seq,
+        proxy_min_seq: vec![[0, 0]; names.len()],
+        agent_selected: 0,
+        workspace: None,
+        workspace_probe_inflight: vec![false; names.len()],
+        workspace_probe_due: false,
+        workspace_probe_last: None,
+        workspace_agent_inflight: vec![false; names.len()],
+        workspace_agent_due: false,
+        workspace_skip,
+        agent_checked: HashSet::new(),
+        agent_models: HashMap::new(),
+        agent_key: None,
+        agent_key_menu: None,
+        agent_model_picker: None,
+        agent_confirm: None,
+        agent_tui_confirm: None,
+        agent_update_confirm: None,
+        agent_report: None,
+        agent_busy: None,
+        harness_proxy_panel: None,
+        harness_proxy_confirm: None,
+        harness_req_seq: 0,
+        pending_agent: None,
+        tui_request: None,
+        agent_seq,
+        agent_min_seq: vec![0; names.len()],
+        host_selected: 0,
+        host_scroll: false,
     };
 
     let res = watch_loop(
         &mut terminal,
         &mut app,
         &rx,
+        &tx,
         &stop,
         &last_input,
         &force_refresh,
+        &proxy_refresh,
+        &agent_refresh,
     );
 
     stop.store(true, Ordering::Relaxed);
     // Let the scheduler stop spawning new probes before the caller closes the
     // ControlMaster sockets. In-flight probes are then cut by those closes.
-    let _ = collector.join();
+    if let Some(collector) = collector {
+        let _ = collector.join();
+    }
+    if let Some(net_thread) = net_thread {
+        let _ = net_thread.join();
+    }
+    if let Some(agent_thread) = agent_thread {
+        let _ = agent_thread.join();
+    }
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
@@ -664,21 +1555,250 @@ fn run_watch(cfg: &Config, names: &[String], roles: &Roles, opts: &SshOpts) -> R
     res.map_err(|e| e.to_string())
 }
 
+/// Options for the on-demand resource probe started by a host workspace. The
+/// agent view keeps its normal collector off; the workspace asks for the full
+/// host picture (GPU, memory, processes and disk) only for the inspected host.
+fn workspace_probe_opts(app: &App) -> SshOpts {
+    let mut opts = app.opts.clone();
+    opts.gpu = true;
+    opts.mem = true;
+    opts.procs = app.cfg.top || app.cfg.procs;
+    opts
+}
+
+fn maybe_start_workspace_probe(app: &mut App, tx: &Sender<Msg>, last_input: &Mutex<Instant>) {
+    let Some(ws) = app.workspace.as_ref() else {
+        return;
+    };
+    if !ws.tab.needs_resources() {
+        return;
+    }
+    let idx = ws.idx;
+    if app
+        .workspace_probe_inflight
+        .get(idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let interval = effective_interval(&app.cfg, last_input);
+    let due = app.workspace_probe_due
+        || app
+            .workspace_probe_last
+            .map(|t| t.elapsed() >= interval)
+            .unwrap_or(true);
+    if !due {
+        return;
+    }
+    let Some(host) = app.hosts.get(idx) else {
+        return;
+    };
+    let alias = host.alias.clone();
+    let opts = workspace_probe_opts(app);
+    let tx = tx.clone();
+    app.workspace_probe_due = false;
+    app.workspace_probe_last = Some(Instant::now());
+    if let Some(slot) = app.workspace_probe_inflight.get_mut(idx) {
+        *slot = true;
+    }
+    std::thread::spawn(move || {
+        let o = probe::run(&alias, &opts, true);
+        let _ = tx.send(Msg::Host(idx, Box::new(o), ProbeSource::Direct));
+    });
+}
+
+/// Outside the agent view the agent watch thread is not running, so a host
+/// workspace fetches the agent facts for its one host on demand. This is a
+/// read-only combined probe (Magpie + harnesses); it runs once when the
+/// overview/agent tab has no data and again on `r`.
+fn maybe_start_workspace_agent_probe(app: &mut App, tx: &Sender<Msg>) {
+    if app.cfg.view == View::Agent {
+        return;
+    }
+    let Some(ws) = app.workspace.as_ref() else {
+        return;
+    };
+    if !matches!(ws.tab, WorkspaceTab::Overview | WorkspaceTab::Agent) {
+        return;
+    }
+    let idx = ws.idx;
+    if app
+        .workspace_agent_inflight
+        .get(idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(host) = app.hosts.get(idx) else {
+        return;
+    };
+    let has_data = host.agent.as_ref().and_then(|s| s.last.as_ref()).is_some();
+    if has_data && !app.workspace_agent_due {
+        return;
+    }
+    let alias = host.label();
+    let tunnel_port = host
+        .magpie
+        .as_ref()
+        .map(|m| m.tunnel_port(&app.cfg.local.magpie, &alias))
+        .unwrap_or_else(|| app.cfg.local.magpie.port_for(&alias));
+    let upstream_port = app.cfg.local.magpie.upstream_port().unwrap_or(3425);
+    let opts = app.opts.clone();
+    let tx = tx.clone();
+    app.workspace_agent_due = false;
+    if let Some(slot) = app.workspace_agent_inflight.get_mut(idx) {
+        *slot = true;
+    }
+    if let Some(h) = app.hosts.get_mut(idx) {
+        let st = h.agent.get_or_insert_with(AgentState::new);
+        st.checking = true;
+    }
+    let seq = app.agent_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        let probe = agent::probe_remote(&alias, &opts, tunnel_port, upstream_port);
+        let at = chrono::Local::now().format("%H:%M:%S").to_string();
+        let _ = tx.send(Msg::AgentRemote(idx, seq, Box::new(probe), at));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn watch_loop(
     terminal: &mut ratatui::Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     rx: &Receiver<Msg>,
+    tx: &Sender<Msg>,
     stop: &Arc<AtomicBool>,
     last_input: &Arc<Mutex<Instant>>,
     force_refresh: &Arc<AtomicBool>,
+    proxy_refresh: &Arc<AtomicBool>,
+    agent_refresh: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     loop {
+        maybe_start_workspace_probe(app, tx, last_input);
+        maybe_start_workspace_agent_probe(app, tx);
         terminal.draw(|f| draw(f, app))?;
 
-        while let Ok(Msg::Host(i, o)) = rx.try_recv() {
-            if let Some(h) = app.hosts.get_mut(i) {
-                apply(h, o);
-                app.update_stability(i);
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Msg::Host(i, o, source) => {
+                    if source == ProbeSource::Direct {
+                        if let Some(slot) = app.workspace_probe_inflight.get_mut(i) {
+                            *slot = false;
+                        }
+                    }
+                    // While a workspace is open its direct full probe owns the
+                    // inspected host; ignore the collector's partial sample so
+                    // it cannot wipe fields this view does not normally fetch.
+                    if source == ProbeSource::Collector
+                        && app.workspace.as_ref().is_some_and(|ws| ws.idx == i)
+                    {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply(h, *o);
+                        app.update_stability(i);
+                    }
+                }
+                Msg::LocalGateways(g) => {
+                    app.cfg.net_gateways = *g;
+                }
+                Msg::ProxyLocal(i, seq, local) => {
+                    if !app.net_seq_ok(i, NetChannel::Proxy, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_proxy_local(h, *local);
+                    }
+                }
+                Msg::ProxyCheck(i, seq, token) => {
+                    if !app.net_seq_ok(i, NetChannel::Proxy, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_proxy_checking(h, token);
+                    }
+                }
+                Msg::ProxyRemote(i, seq, token, probe, at) => {
+                    if !app.net_seq_ok(i, NetChannel::Proxy, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_proxy_remote(h, token, *probe, at);
+                    }
+                }
+                Msg::MagpieLocal(i, seq, local) => {
+                    if !app.net_seq_ok(i, NetChannel::Magpie, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_magpie_local(h, *local);
+                    }
+                }
+                Msg::MagpieCheck(i, seq, token) => {
+                    if !app.net_seq_ok(i, NetChannel::Magpie, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_magpie_checking(h, token);
+                    }
+                }
+                Msg::MagpieRemote(i, seq, token, probe, at) => {
+                    if !app.net_seq_ok(i, NetChannel::Magpie, seq) {
+                        continue;
+                    }
+                    if let Some(h) = app.hosts.get_mut(i) {
+                        apply_magpie_remote(h, token, *probe, at);
+                    }
+                }
+                Msg::NetOpDone(outcome) => {
+                    finish_net_op(app, *outcome);
+                    if app.cfg.view == View::Agent {
+                        agent_refresh.store(true, Ordering::Relaxed);
+                    }
+                }
+                Msg::AgentRemote(i, seq, probe, at) => {
+                    if let Some(slot) = app.workspace_agent_inflight.get_mut(i) {
+                        *slot = false;
+                    }
+                    apply_agent_remote(app, i, seq, *probe, at);
+                }
+                Msg::AgentChecking(i, seq, on) => apply_agent_checking(app, i, seq, on),
+                Msg::AgentKeysLoaded(res) => apply_agent_keys_loaded(app, res),
+                Msg::AgentKeyRemoved(res) => apply_agent_key_removed(app, res),
+                Msg::AgentProgress(i, msg) => {
+                    if let Some(b) = app.agent_busy.as_mut() {
+                        if b.idx == i {
+                            if b.history.last().map(String::as_str) != Some(msg.as_str()) {
+                                b.history.push(msg.clone());
+                                if b.history.len() > 4 {
+                                    b.history.remove(0);
+                                }
+                            }
+                            b.progress = msg;
+                        }
+                    }
+                }
+                Msg::HarnessProxyProbe(i, seq, probe) => {
+                    apply_harness_proxy_probe(app, i, seq, *probe)
+                }
+                Msg::AgentDone(i, kind, report, outcome, probe, retry_key) => {
+                    finish_agent_done(
+                        app,
+                        i,
+                        kind,
+                        *report,
+                        outcome.map(|o| *o),
+                        probe.map(|p| *p),
+                        retry_key,
+                    );
+                    if kind == AgentJobKind::HarnessProxy
+                        && app.harness_proxy_panel.as_ref().is_some_and(|p| p.idx == i)
+                    {
+                        refresh_harness_proxy_probe(app, i, tx);
+                    }
+                }
             }
         }
 
@@ -688,13 +1808,30 @@ fn watch_loop(
             }
             match event::read()? {
                 Event::Key(k) => {
-                    if app.filter_input.is_none()
-                        && k.modifiers.is_empty()
-                        && k.code == KeyCode::Char('r')
-                    {
+                    let locked = app.modal_locked();
+                    if !locked && k.modifiers.is_empty() && k.code == KeyCode::Char('r') {
                         force_refresh.store(true, Ordering::Relaxed);
+                        proxy_refresh.store(true, Ordering::Relaxed);
+                        agent_refresh.store(true, Ordering::Relaxed);
+                        if app.workspace.is_some() {
+                            app.workspace_probe_due = true;
+                            app.workspace_agent_due = true;
+                        }
                     }
-                    if handle_key(app, k) {
+                    let quit = handle_key(app, k, tx);
+                    start_pending_op(app, tx);
+                    start_pending_agent_job(app, tx);
+                    if let Some(req) = app.tui_request.take() {
+                        run_tui_handoff(
+                            terminal,
+                            app,
+                            req,
+                            force_refresh,
+                            proxy_refresh,
+                            agent_refresh,
+                        )?;
+                    }
+                    if quit {
                         stop.store(true, Ordering::Relaxed);
                         return Ok(());
                     }
@@ -711,10 +1848,379 @@ fn watch_loop(
     }
 }
 
-fn handle_key(app: &mut App, k: KeyEvent) -> bool {
+fn finish_net_op(app: &mut App, outcome: OpOutcome) {
+    let idx = outcome.idx;
+    let channel = outcome.channel;
+    // Any result for this channel whose check started before this action
+    // finished is stale, even if it arrives after completion. Results for the
+    // other channel remain valid.
+    let threshold = app.proxy_seq.load(Ordering::Relaxed).saturating_add(1);
+    if let Some(m) = app.proxy_min_seq.get_mut(idx) {
+        m[channel.index()] = threshold;
+    }
+    if app
+        .net_busy
+        .as_ref()
+        .is_some_and(|b| b.idx == idx && b.channel == channel && b.action == outcome.action)
+    {
+        app.net_busy = None;
+    }
+    if let Some(h) = app.hosts.get_mut(idx) {
+        apply_net_outcome(h, &outcome);
+    }
+    let alias = app
+        .hosts
+        .get(idx)
+        .map(|h| h.label())
+        .unwrap_or_else(|| format!("#{}", idx + 1));
+    let tone = match outcome.kind {
+        OpKind::Ok => Tone::Green,
+        OpKind::Warn => Tone::Yellow,
+        OpKind::Fail => Tone::Red,
+    };
+    app.notice = Some((
+        format!("{alias} {}: {}", channel.label(), outcome.message),
+        tone,
+        Instant::now(),
+        Duration::from_secs(10),
+    ));
+}
+
+fn apply_net_outcome(host: &mut Host, outcome: &OpOutcome) {
+    match outcome.channel {
+        NetChannel::Proxy => {
+            if let Some(local) = &outcome.local {
+                if host.proxy.is_none() {
+                    host.proxy = Some(ProxyState::new(local.clone()));
+                } else {
+                    apply_proxy_local(host, local.clone());
+                }
+            }
+            if let Some(probe) = &outcome.probe {
+                if let Some(st) = host.proxy.as_mut() {
+                    st.remote.last = Some(probe.clone());
+                    st.remote.checked_at = outcome.checked_at.clone();
+                    st.remote.checking = false;
+                }
+            }
+        }
+        NetChannel::Magpie => {
+            if let Some(local) = &outcome.local {
+                if host.magpie.is_none() {
+                    host.magpie = Some(MagpieState::new(local.clone()));
+                } else {
+                    apply_magpie_local(host, local.clone());
+                }
+            }
+            if let Some(probe) = &outcome.magpie {
+                if let Some(st) = host.magpie.as_mut() {
+                    st.remote.last = Some(probe.clone());
+                    st.remote.checked_at = outcome.checked_at.clone();
+                    st.remote.checking = false;
+                }
+            }
+        }
+    }
+}
+
+fn start_pending_op(app: &mut App, tx: &Sender<Msg>) {
+    let Some((idx, channel, action)) = app.pending_op.take() else {
+        return;
+    };
+    let Some(host) = app.hosts.get(idx) else {
+        return;
+    };
+    let alias = host.label();
+    let proxy_initial = host.proxy.clone();
+    let magpie_initial = host.magpie.clone();
+    let names: Vec<String> = app.hosts.iter().map(|h| h.alias.clone()).collect();
+    app.net_busy = Some(NetBusy {
+        idx,
+        channel,
+        alias,
+        action,
+        started: Instant::now(),
+    });
+    let tx = tx.clone();
+    let opts = app.opts.clone();
+    let ssh_config = app.cfg.ssh_config.clone();
+    let proxy_settings = app.cfg.local.proxy.clone();
+    let magpie_settings = app.cfg.local.magpie.clone();
+    std::thread::spawn(move || {
+        let outcome = match channel {
+            NetChannel::Proxy => {
+                let ctx = OpContext::new(proxy_settings, opts, ssh_config, names);
+                proxy_ops::execute(&ctx, idx, action, proxy_initial.as_ref())
+            }
+            NetChannel::Magpie => {
+                let ctx =
+                    OpContext::magpie(magpie_settings, proxy_settings, opts, ssh_config, names);
+                proxy_ops::execute_magpie(&ctx, idx, action, magpie_initial.as_ref())
+            }
+        };
+        let _ = tx.send(Msg::NetOpDone(Box::new(outcome)));
+    });
+}
+
+fn handle_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    if app.agent_busy.is_some() {
+        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            if let Some(busy) = app.agent_busy.as_mut() {
+                if !busy.cancel.swap(true, Ordering::Relaxed) {
+                    busy.progress =
+                        "cancelling… (stopping the local SSH client; a remote step may still finish; report follows)"
+                            .into();
+                }
+            }
+        }
+        return false;
+    }
+    if app.net_busy.is_some() {
+        return false;
+    }
+    if app.agent_report.is_some() {
+        // After a failure the report is self-contained (errors + manual
+        // continuation). Ctrl-C leaves the TUI immediately so the user can
+        // finish manually; Enter/Esc/q only close the modal.
+        if ctrl && k.code == KeyCode::Char('c') {
+            return true;
+        }
+        if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
+            app.agent_report = None;
+        }
+        return false;
+    }
+    if app.harness_proxy_confirm.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                if let Some(c) = app.harness_proxy_confirm.take() {
+                    app.pending_agent = Some(PendingAgentJob {
+                        idx: c.idx,
+                        kind: AgentJobKind::HarnessProxy,
+                        install_proxy: false,
+                        harness: Some(HarnessProxyJob {
+                            set: c.set,
+                            remove: c.remove,
+                            port: c.port,
+                            local_hint: c.local_hint,
+                            restart_codex_daemon: c.restart_codex_daemon,
+                        }),
+                    });
+                }
+            }
+            KeyCode::Esc => app.harness_proxy_confirm = None,
+            _ => {}
+        }
+        return false;
+    }
+    if app.harness_proxy_panel.is_some() {
+        handle_harness_proxy_panel_key(app, k, tx);
+        return false;
+    }
+    if app.agent_key_menu.is_some() {
+        handle_key_menu_key(app, k, ctrl, tx);
+        return false;
+    }
+    if app.agent_model_picker.is_some() {
+        handle_model_picker_key(app, k);
+        return false;
+    }
+    if app.net_confirm.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                if let Some(c) = app.net_confirm.take() {
+                    app.pending_op = Some((c.idx, c.channel, c.action));
+                }
+            }
+            KeyCode::Esc => app.net_confirm = None,
+            _ => {}
+        }
+        return false;
+    }
+    if app.agent_confirm.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                if let Some(c) = app.agent_confirm.take() {
+                    app.pending_agent = Some(PendingAgentJob {
+                        idx: c.idx,
+                        kind: AgentJobKind::Apply,
+                        install_proxy: c.install_proxy,
+                        harness: None,
+                    });
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(c) = app.agent_confirm.as_mut() {
+                    c.install_proxy = !c.install_proxy;
+                }
+            }
+            KeyCode::Esc => app.agent_confirm = None,
+            _ => {}
+        }
+        return false;
+    }
+    if app.agent_tui_confirm.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                if let Some(c) = app.agent_tui_confirm.take() {
+                    app.tui_request = Some(TuiRequest {
+                        alias: c.alias,
+                        program: c.program,
+                        proxy_port: c.proxy_port,
+                    });
+                }
+            }
+            KeyCode::Esc => app.agent_tui_confirm = None,
+            _ => {}
+        }
+        return false;
+    }
+    if app.agent_update_confirm.is_some() {
+        match k.code {
+            KeyCode::Enter => {
+                if let Some(c) = app.agent_update_confirm.take() {
+                    app.pending_agent = Some(PendingAgentJob {
+                        idx: c.idx,
+                        kind: AgentJobKind::Update,
+                        install_proxy: false,
+                        harness: None,
+                    });
+                }
+            }
+            KeyCode::Esc => app.agent_update_confirm = None,
+            _ => {}
+        }
+        return false;
+    }
     if app.filter_input.is_some() {
         return handle_filter_key(app, k, ctrl);
+    }
+    // The workspace is a full screen over whatever host list opened it, so its
+    // keys take precedence over view-specific selection and shortcuts.
+    if app.workspace.is_some() && handle_workspace_key(app, k, tx) {
+        return false;
+    }
+    if app.workspace.is_none() && matches!(app.cfg.view, View::All | View::Gpu) {
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_host_selection(1);
+                return false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_host_selection(-1);
+                return false;
+            }
+            KeyCode::PageDown => {
+                app.move_host_selection(10);
+                return false;
+            }
+            KeyCode::PageUp => {
+                app.move_host_selection(-10);
+                return false;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                app.host_selected = 0;
+                app.host_scroll = true;
+                return false;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let n = app.visible_host_indices().len();
+                app.host_selected = n.saturating_sub(1);
+                app.host_scroll = true;
+                return false;
+            }
+            KeyCode::Enter => {
+                app.open_selected_list_host();
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if app.workspace.is_none() && app.cfg.view == View::Net {
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_net_selection(1);
+                return false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_net_selection(-1);
+                return false;
+            }
+            KeyCode::PageDown => {
+                app.move_net_selection(10);
+                return false;
+            }
+            KeyCode::PageUp => {
+                app.move_net_selection(-10);
+                return false;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                app.net_selected = 0;
+                return false;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let n = app.visible_net_count();
+                app.net_selected = n.saturating_sub(1);
+                return false;
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                app.request_net_action(NetAction::Ensure);
+                return false;
+            }
+            KeyCode::Char('s') => {
+                app.request_net_action(NetAction::Stop);
+                return false;
+            }
+            KeyCode::Char('u') => {
+                app.request_net_action(NetAction::Uninstall);
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if app.workspace.is_none() && app.cfg.view == View::Agent {
+        match k.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_agent_selection(1);
+                return false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_agent_selection(-1);
+                return false;
+            }
+            KeyCode::PageDown => {
+                app.move_agent_selection(10);
+                return false;
+            }
+            KeyCode::PageUp => {
+                app.move_agent_selection(-10);
+                return false;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                app.agent_selected = 0;
+                return false;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let n = app.visible_host_indices().len();
+                app.agent_selected = n.saturating_sub(1);
+                return false;
+            }
+            KeyCode::Enter => {
+                app.open_selected_host(WorkspaceTab::Overview);
+                return false;
+            }
+            KeyCode::Char('a') => {
+                app.open_selected_host(WorkspaceTab::Agent);
+                return false;
+            }
+            // Same host workspace, opened directly on one section.
+            KeyCode::Char('n') => {
+                app.open_selected_host(WorkspaceTab::Net);
+                return false;
+            }
+            _ => {}
+        }
     }
     match k.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
@@ -722,17 +2228,38 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
             app.filter_input = Some(app.cfg.filter.clone().unwrap_or_default());
         }
         KeyCode::Char('c') | KeyCode::Char('C') if ctrl => app.copy_panel_notice(),
-        KeyCode::Char('+') | KeyCode::Char('=') => app.change_need(NEED_STEP_MIB),
-        KeyCode::Char('-') | KeyCode::Char('_') => app.change_need(-NEED_STEP_MIB),
-        KeyCode::Char(']') => app.change_total(NEED_STEP_MIB),
-        KeyCode::Char('[') => app.change_total(-NEED_STEP_MIB),
+        KeyCode::Char('+') | KeyCode::Char('=')
+            if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
+        {
+            app.change_need(NEED_STEP_MIB)
+        }
+        KeyCode::Char('-') | KeyCode::Char('_')
+            if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
+        {
+            app.change_need(-NEED_STEP_MIB)
+        }
+        KeyCode::Char(']')
+            if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
+        {
+            app.change_total(NEED_STEP_MIB)
+        }
+        KeyCode::Char('[')
+            if app.workspace.is_none() && !matches!(app.cfg.view, View::Net | View::Agent) =>
+        {
+            app.change_total(-NEED_STEP_MIB)
+        }
         KeyCode::Down | KeyCode::Char('j') => app.scroll = app.scroll.saturating_add(1),
         KeyCode::Up | KeyCode::Char('k') => app.scroll = app.scroll.saturating_sub(1),
         KeyCode::PageDown | KeyCode::Char(' ') => app.scroll = app.scroll.saturating_add(10),
         KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
         KeyCode::Home | KeyCode::Char('g') => app.scroll = 0,
         KeyCode::End | KeyCode::Char('G') => app.scroll = u16::MAX,
-        KeyCode::Char('s') if app.cfg.view != View::Free => app.sort_free = !app.sort_free,
+        KeyCode::Char('s')
+            if app.workspace.is_none()
+                && !matches!(app.cfg.view, View::Free | View::Net | View::Agent) =>
+        {
+            app.sort_free = !app.sort_free
+        }
         _ => {}
     }
     false
@@ -750,6 +2277,12 @@ fn handle_filter_key(app: &mut App, k: KeyEvent, ctrl: bool) -> bool {
             app.cfg.filter = if value.is_empty() { None } else { Some(value) };
             app.filter_input = None;
             app.scroll = 0;
+            app.net_selected = 0;
+            app.agent_selected = 0;
+            app.host_selected = 0;
+            if app.workspace.is_some() {
+                app.close_workspace();
+            }
         }
         KeyCode::Esc => app.filter_input = None,
         KeyCode::Backspace => {
@@ -762,7 +2295,1957 @@ fn handle_filter_key(app: &mut App, k: KeyEvent, ctrl: bool) -> bool {
     false
 }
 
+fn handle_key_menu_key(app: &mut App, k: KeyEvent, ctrl: bool, tx: &Sender<Msg>) {
+    enum Act {
+        None,
+        Close,
+        BackToList,
+        Set(PendingKey),
+        Remove(GatewayKey),
+    }
+    if app.agent_key_menu.as_ref().is_some_and(|m| m.removing) {
+        return;
+    }
+    let workspace_alias = app
+        .workspace_host()
+        .map(|(_, h)| h.label())
+        .unwrap_or_default();
+    let act = {
+        let Some(menu) = app.agent_key_menu.as_mut() else {
+            return;
+        };
+        match menu.stage {
+            KeyMenuStage::List => {
+                let count = 2 + menu.keys.len();
+                match k.code {
+                    KeyCode::Esc => Act::Close,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        menu.selected = menu.selected.saturating_sub(1);
+                        Act::None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        menu.selected = (menu.selected + 1).min(count.saturating_sub(1));
+                        Act::None
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if menu.selected >= 2 {
+                            if let Some(key) = menu.keys.get(menu.selected - 2).cloned() {
+                                menu.remove_target = Some(key);
+                                menu.stage = KeyMenuStage::ConfirmRemove;
+                                menu.error = None;
+                                menu.info = None;
+                            }
+                        }
+                        Act::None
+                    }
+                    KeyCode::Enter => {
+                        menu.error = None;
+                        match menu.selected {
+                            0 => {
+                                let alias = workspace_alias.clone();
+                                if !agent_ops::valid_key_name(&alias) {
+                                    menu.custom_input = alias;
+                                    menu.stage = KeyMenuStage::CustomName;
+                                    Act::None
+                                } else if menu.keys.iter().any(|k| k.name == alias) {
+                                    menu.error = Some(format!(
+                                        "gateway key '{alias}' already exists on this Mac; pick it below (paste its secret) or use a custom name"
+                                    ));
+                                    Act::None
+                                } else {
+                                    Act::Set(PendingKey {
+                                        label: format!("new key '{alias}' on this Mac"),
+                                        spec: KeySpec::Create { name: alias },
+                                    })
+                                }
+                            }
+                            1 => {
+                                menu.custom_input = workspace_alias.clone();
+                                menu.stage = KeyMenuStage::CustomName;
+                                Act::None
+                            }
+                            n => {
+                                if let Some(key) = menu.keys.get(n - 2) {
+                                    let label = format!("existing key '{}'", key.name);
+                                    menu.existing_label = label.clone();
+                                    menu.secret_input.clear();
+                                    menu.stage = KeyMenuStage::PasteSecret;
+                                    let _ = label;
+                                    Act::None
+                                } else {
+                                    Act::None
+                                }
+                            }
+                        }
+                    }
+                    _ => Act::None,
+                }
+            }
+            KeyMenuStage::CustomName => match k.code {
+                KeyCode::Esc => {
+                    menu.stage = KeyMenuStage::List;
+                    menu.error = None;
+                    Act::BackToList
+                }
+                KeyCode::Enter => {
+                    let name = menu.custom_input.trim().to_string();
+                    if agent_ops::valid_key_name(&name) {
+                        Act::Set(PendingKey {
+                            label: format!("new key '{name}' on this Mac"),
+                            spec: KeySpec::Create { name },
+                        })
+                    } else {
+                        menu.error = Some(
+                            "key name must be 1–64 printable characters and not start with '-'"
+                                .into(),
+                        );
+                        Act::None
+                    }
+                }
+                KeyCode::Backspace => {
+                    menu.custom_input.pop();
+                    Act::None
+                }
+                KeyCode::Char('u') if ctrl => {
+                    menu.custom_input.clear();
+                    Act::None
+                }
+                KeyCode::Char(c)
+                    if !ctrl && !c.is_control() && menu.custom_input.chars().count() < 64 =>
+                {
+                    menu.custom_input.push(c);
+                    Act::None
+                }
+                _ => Act::None,
+            },
+            KeyMenuStage::PasteSecret => match k.code {
+                KeyCode::Esc => {
+                    menu.secret_input.clear();
+                    menu.stage = KeyMenuStage::List;
+                    menu.error = None;
+                    Act::BackToList
+                }
+                KeyCode::Enter => {
+                    let secret = menu.secret_input.trim().to_string();
+                    if secret.is_empty() {
+                        menu.error = Some("paste the key secret first".into());
+                        Act::None
+                    } else {
+                        let pk = PendingKey {
+                            label: menu.existing_label.clone(),
+                            spec: KeySpec::Existing { secret },
+                        };
+                        menu.secret_input.clear();
+                        Act::Set(pk)
+                    }
+                }
+                KeyCode::Backspace => {
+                    menu.secret_input.pop();
+                    Act::None
+                }
+                KeyCode::Char('u') if ctrl => {
+                    menu.secret_input.clear();
+                    Act::None
+                }
+                KeyCode::Char(c) if !ctrl && !c.is_control() && menu.secret_input.len() < 1024 => {
+                    menu.secret_input.push(c);
+                    Act::None
+                }
+                _ => Act::None,
+            },
+            KeyMenuStage::ConfirmRemove => match k.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    menu.remove_target = None;
+                    menu.error = None;
+                    menu.stage = KeyMenuStage::List;
+                    Act::BackToList
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if let Some(key) = menu.remove_target.clone() {
+                        menu.removing = true;
+                        menu.error = None;
+                        menu.info = None;
+                        Act::Remove(key)
+                    } else {
+                        menu.stage = KeyMenuStage::List;
+                        Act::None
+                    }
+                }
+                _ => Act::None,
+            },
+        }
+    };
+    match act {
+        Act::None => {}
+        Act::Close => {
+            if let Some(m) = app.agent_key_menu.take() {
+                // Drop secret input immediately.
+                let _ = (m.secret_input, m.custom_input);
+            }
+        }
+        Act::BackToList => {}
+        Act::Remove(key) => {
+            let program = agent::local_magpie_program();
+            let id = key.id;
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let res = agent::remove_local_gateway_key(&program, &id, Duration::from_secs(10));
+                let _ = tx.send(Msg::AgentKeyRemoved(res));
+            });
+        }
+        Act::Set(pk) => {
+            let then_apply = app.agent_key_menu.take().is_some_and(|m| m.then_apply);
+            let label = pk.label.clone();
+            app.agent_key = Some(pk);
+            if then_apply {
+                if let Some((idx, _)) = app.workspace_host() {
+                    app.agent_confirm = Some(AgentConfirm {
+                        idx,
+                        install_proxy: true,
+                    });
+                }
+            } else {
+                app.notice = Some((
+                    format!("gateway key for next Apply: {label}"),
+                    Tone::Accent,
+                    Instant::now(),
+                    Duration::from_secs(5),
+                ));
+            }
+        }
+    }
+}
+
+fn handle_model_picker_key(app: &mut App, k: KeyEvent) {
+    let Some(picker) = app.agent_model_picker.as_ref() else {
+        return;
+    };
+    let agent_id = picker.agent_id.clone();
+    let agent_name = picker.agent_name.clone();
+    let selected = picker.selected;
+    let options = app.model_options(&agent_id);
+    match k.code {
+        KeyCode::Esc => app.agent_model_picker = None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(p) = app.agent_model_picker.as_mut() {
+                p.selected = p.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(p) = app.agent_model_picker.as_mut() {
+                p.selected = (p.selected + 1).min(options.len().saturating_sub(1));
+            }
+        }
+        KeyCode::Enter => {
+            match options.get(selected).cloned().flatten() {
+                Some(model) => {
+                    app.agent_models.insert(agent_id.clone(), model.clone());
+                    app.notice = Some((
+                        format!("{agent_name}: Apply will wire {model}"),
+                        Tone::Accent,
+                        Instant::now(),
+                        Duration::from_secs(4),
+                    ));
+                }
+                None => {
+                    app.agent_models.remove(&agent_id);
+                    app.notice = Some((
+                        format!("{agent_name}: Apply will use the default mac/... model"),
+                        Tone::Accent,
+                        Instant::now(),
+                        Duration::from_secs(4),
+                    ));
+                }
+            }
+            app.agent_model_picker = None;
+        }
+        _ => {}
+    }
+}
+
+fn switch_workspace_tab(app: &mut App, tab: WorkspaceTab) {
+    if let Some(ws) = app.workspace.as_mut() {
+        if ws.tab != tab {
+            ws.tab = tab;
+            app.scroll = 0;
+            if tab != WorkspaceTab::Agent {
+                app.harness_proxy_panel = None;
+                app.harness_proxy_confirm = None;
+            }
+        }
+    }
+}
+
+fn handle_workspace_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) -> bool {
+    let Some(ws) = app.workspace.as_ref() else {
+        return false;
+    };
+    let idx = ws.idx;
+    let tab = ws.tab;
+    let sel_agent = ws.selected_agent;
+    let sel_chan = ws.selected_channel;
+    match k.code {
+        KeyCode::Esc => {
+            app.close_workspace();
+            return true;
+        }
+        KeyCode::Tab | KeyCode::Right => {
+            switch_workspace_tab(app, tab.next());
+            return true;
+        }
+        KeyCode::BackTab | KeyCode::Left => {
+            switch_workspace_tab(app, tab.prev());
+            return true;
+        }
+        KeyCode::Char(c @ '1'..='5') => {
+            if let Some(next) = WorkspaceTab::from_number(c as usize - '0' as usize) {
+                switch_workspace_tab(app, next);
+            }
+            return true;
+        }
+        KeyCode::Char('r') => {
+            app.workspace_probe_due = true;
+            app.workspace_agent_due = true;
+            return true;
+        }
+        _ => {}
+    }
+    match tab {
+        WorkspaceTab::Overview => match k.code {
+            KeyCode::Char('g') => {
+                switch_workspace_tab(app, WorkspaceTab::Gpu);
+                true
+            }
+            KeyCode::Char('d') => {
+                switch_workspace_tab(app, WorkspaceTab::Data);
+                true
+            }
+            KeyCode::Char('n') => {
+                switch_workspace_tab(app, WorkspaceTab::Net);
+                true
+            }
+            KeyCode::Char('a') => {
+                switch_workspace_tab(app, WorkspaceTab::Agent);
+                true
+            }
+            _ => false,
+        },
+        WorkspaceTab::Gpu => match k.code {
+            KeyCode::Char('s') => {
+                app.sort_free = !app.sort_free;
+                true
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                app.change_need(NEED_STEP_MIB);
+                true
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                app.change_need(-NEED_STEP_MIB);
+                true
+            }
+            KeyCode::Char(']') => {
+                app.change_total(NEED_STEP_MIB);
+                true
+            }
+            KeyCode::Char('[') => {
+                app.change_total(-NEED_STEP_MIB);
+                true
+            }
+            _ => false,
+        },
+        WorkspaceTab::Data => false,
+        WorkspaceTab::Net => match k.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(ws) = app.workspace.as_mut() {
+                    ws.selected_channel = sel_chan.saturating_sub(1);
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(ws) = app.workspace.as_mut() {
+                    ws.selected_channel = (sel_chan + 1).min(NetChannel::ALL.len() - 1);
+                }
+                true
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                app.request_net_action_for(
+                    idx,
+                    NetChannel::ALL[sel_chan.min(1)],
+                    NetAction::Ensure,
+                );
+                true
+            }
+            KeyCode::Char('s') => {
+                app.request_net_action_for(idx, NetChannel::ALL[sel_chan.min(1)], NetAction::Stop);
+                true
+            }
+            KeyCode::Char('u') => {
+                app.request_net_action_for(
+                    idx,
+                    NetChannel::ALL[sel_chan.min(1)],
+                    NetAction::Uninstall,
+                );
+                true
+            }
+            _ => false,
+        },
+        WorkspaceTab::Agent => match k.code {
+            KeyCode::Up => {
+                if let Some(ws) = app.workspace.as_mut() {
+                    ws.selected_agent = sel_agent.saturating_sub(1);
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = app.workspace_agent_rows().len().max(1);
+                if let Some(ws) = app.workspace.as_mut() {
+                    ws.selected_agent = (sel_agent + 1).min(count.saturating_sub(1));
+                }
+                true
+            }
+            KeyCode::Char(' ') => {
+                let rows = app.workspace_agent_rows();
+                let sel = sel_agent.min(rows.len().saturating_sub(1));
+                if let Some(row) = rows.get(sel) {
+                    let id = row.id.clone();
+                    if app.agent_checked.contains(&id) {
+                        app.agent_checked.remove(&id);
+                    } else {
+                        app.agent_checked.insert(id);
+                    }
+                }
+                true
+            }
+            KeyCode::Char('m') => {
+                app.open_model_picker();
+                true
+            }
+            KeyCode::Char('a') | KeyCode::Enter => {
+                app.request_apply(tx);
+                true
+            }
+            KeyCode::Char('k') => {
+                app.open_key_menu(false, tx);
+                true
+            }
+            KeyCode::Char('t') => {
+                app.request_tui();
+                true
+            }
+            KeyCode::Char('u') => {
+                app.request_update();
+                true
+            }
+            KeyCode::Char('p') => {
+                app.open_harness_proxy_panel(tx);
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+fn apply_agent_remote(app: &mut App, idx: usize, seq: u64, probe: AgentProbe, at: String) {
+    if app.agent_busy.as_ref().is_some_and(|b| b.idx == idx) {
+        return;
+    }
+    if seq < app.agent_min_seq.get(idx).copied().unwrap_or(0) {
+        return;
+    }
+    if let Some(h) = app.hosts.get_mut(idx) {
+        let st = h.agent.get_or_insert_with(AgentState::new);
+        st.last = Some(probe);
+        st.checked_at = Some(at);
+        st.checking = false;
+    }
+}
+
+fn harness_local_port(host: &Host) -> Option<u16> {
+    host.proxy.as_ref().and_then(|p| p.local.port())
+}
+
+fn refresh_harness_proxy_probe(app: &mut App, idx: usize, tx: &Sender<Msg>) {
+    let Some(alias) = app.hosts.get(idx).map(|h| h.label()) else {
+        return;
+    };
+    let opts = app.opts.clone();
+    let env_rel = harness_proxy::safe_env_rel(&app.cfg.local.proxy.remote_env).to_string();
+    app.harness_req_seq = app.harness_req_seq.wrapping_add(1);
+    let seq = app.harness_req_seq;
+    if let Some(panel) = app.harness_proxy_panel.as_mut() {
+        if panel.idx == idx {
+            panel.loading = true;
+            panel.probe = None;
+            panel.request_seq = seq;
+        }
+    }
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let probe = harness_proxy::probe_remote(&alias, &opts, &env_rel);
+        let _ = tx.send(Msg::HarnessProxyProbe(idx, seq, Box::new(probe)));
+    });
+}
+
+fn apply_harness_proxy_probe(
+    app: &mut App,
+    idx: usize,
+    seq: u64,
+    probe: harness_proxy::HarnessProxyProbe,
+) {
+    if let Some(panel) = app.harness_proxy_panel.as_mut() {
+        if panel.idx == idx && panel.request_seq == seq {
+            panel.loading = false;
+            panel.probe = Some(probe);
+        }
+    }
+}
+
+fn open_harness_proxy_confirm(app: &mut App) {
+    let Some(panel) = app.harness_proxy_panel.as_ref() else {
+        return;
+    };
+    if panel.loading {
+        app.notice = Some((
+            "still checking remote proxy config…".into(),
+            Tone::Yellow,
+            Instant::now(),
+            Duration::from_secs(4),
+        ));
+        return;
+    }
+    let Some(probe) = panel.probe.clone() else {
+        app.notice = Some((
+            "no proxy probe result: press r to recheck".into(),
+            Tone::Yellow,
+            Instant::now(),
+            Duration::from_secs(4),
+        ));
+        return;
+    };
+    if let Some(err) = &probe.ssh_error {
+        app.notice = Some((
+            format!("proxy probe failed: {err}"),
+            Tone::Red,
+            Instant::now(),
+            Duration::from_secs(6),
+        ));
+        return;
+    }
+    let idx = panel.idx;
+    let alias = panel.alias.clone();
+    let local_hint = app.hosts.get(idx).and_then(harness_local_port);
+    let port = probe.target_port(local_hint);
+    let env_rel = harness_proxy::safe_env_rel(&app.cfg.local.proxy.remote_env).to_string();
+    let set: Vec<String> = harness_proxy::IDS
+        .iter()
+        .filter(|id| panel.set.contains(**id))
+        .map(|s| s.to_string())
+        .collect();
+    let remove: Vec<String> = harness_proxy::IDS
+        .iter()
+        .filter(|id| panel.remove.contains(**id))
+        .map(|s| s.to_string())
+        .collect();
+    if set.is_empty() && remove.is_empty() {
+        app.notice = Some((
+            "nothing selected: Space toggles set/update, x toggles remove".into(),
+            Tone::Yellow,
+            Instant::now(),
+            Duration::from_secs(5),
+        ));
+        return;
+    }
+    if !set.is_empty() && port.is_none() {
+        app.notice = Some((
+            "no configured remote proxy port (proxy.env or local tunnel); configure the proxy channel first — removal still works"
+                .into(),
+            Tone::Yellow,
+            Instant::now(),
+            Duration::from_secs(6),
+        ));
+        return;
+    }
+    let port_source = if probe.proxy_env_port.is_some() {
+        format!("remote ~/{env_rel}")
+    } else if local_hint.is_some() {
+        "local tunnel LaunchAgent fallback".to_string()
+    } else {
+        "none".to_string()
+    };
+    let touches_codex = set.iter().chain(remove.iter()).any(|id| id == "codex");
+    let restart_codex_daemon = probe.codex_daemon_active && touches_codex;
+    app.harness_proxy_confirm = Some(HarnessProxyConfirm {
+        idx,
+        alias,
+        set,
+        remove,
+        port,
+        port_source,
+        probe,
+        restart_codex_daemon,
+        proxy_env_rel: env_rel,
+        local_hint,
+    });
+}
+
+fn handle_harness_proxy_panel_key(app: &mut App, k: KeyEvent, tx: &Sender<Msg>) {
+    let Some(panel) = app.harness_proxy_panel.as_ref() else {
+        return;
+    };
+    let idx = panel.idx;
+    let count = harness_proxy::IDS.len();
+    match k.code {
+        KeyCode::Esc => {
+            app.harness_proxy_panel = None;
+            app.harness_proxy_confirm = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(panel) = app.harness_proxy_panel.as_mut() {
+                panel.selected = panel.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(panel) = app.harness_proxy_panel.as_mut() {
+                panel.selected = (panel.selected + 1).min(count.saturating_sub(1));
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Some(panel) = app.harness_proxy_panel.as_mut() {
+                let id = harness_proxy::IDS[panel.selected.min(count - 1)];
+                if !panel.set.remove(id) {
+                    panel.set.insert(id.to_string());
+                    panel.remove.remove(id);
+                }
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') => {
+            if let Some(panel) = app.harness_proxy_panel.as_mut() {
+                let id = harness_proxy::IDS[panel.selected.min(count - 1)];
+                if !panel.remove.remove(id) {
+                    panel.remove.insert(id.to_string());
+                    panel.set.remove(id);
+                }
+            }
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => refresh_harness_proxy_probe(app, idx, tx),
+        KeyCode::Enter => open_harness_proxy_confirm(app),
+        _ => {}
+    }
+}
+
+fn apply_agent_checking(app: &mut App, idx: usize, seq: u64, on: bool) {
+    if app.agent_busy.as_ref().is_some_and(|b| b.idx == idx) {
+        return;
+    }
+    if seq < app.agent_min_seq.get(idx).copied().unwrap_or(0) {
+        return;
+    }
+    if let Some(h) = app.hosts.get_mut(idx) {
+        if let Some(st) = h.agent.as_mut() {
+            st.checking = on;
+        }
+    }
+}
+
+fn apply_agent_keys_loaded(app: &mut App, res: Result<Vec<GatewayKey>, String>) {
+    let Some(menu) = app.agent_key_menu.as_mut() else {
+        return;
+    };
+    menu.loading = false;
+    match res {
+        Ok(keys) => {
+            menu.keys = keys;
+            menu.error = None;
+            let count = 2 + menu.keys.len();
+            if menu.selected >= count {
+                menu.selected = count.saturating_sub(1);
+            }
+        }
+        Err(e) => {
+            menu.keys.clear();
+            menu.error = Some(e);
+        }
+    }
+}
+
+fn apply_agent_key_removed(app: &mut App, res: Result<(), String>) {
+    let mut removed_name: Option<String> = None;
+    if let Some(menu) = app.agent_key_menu.as_mut() {
+        menu.removing = false;
+        match res {
+            Ok(()) => {
+                if let Some(k) = menu.remove_target.take() {
+                    menu.keys.retain(|x| x.id != k.id);
+                    let count = 2 + menu.keys.len();
+                    if menu.selected >= count {
+                        menu.selected = count.saturating_sub(1);
+                    }
+                    menu.info = Some(format!("removed local gateway key '{}' ({})", k.name, k.id));
+                    removed_name = Some(k.name);
+                }
+                menu.stage = KeyMenuStage::List;
+                menu.error = None;
+            }
+            Err(e) => {
+                menu.remove_target = None;
+                menu.stage = KeyMenuStage::List;
+                menu.info = None;
+                menu.error = Some(e);
+            }
+        }
+    }
+    if let Some(name) = removed_name {
+        let pending_matches = app.agent_key.as_ref().is_some_and(|pk| {
+            pk.label == format!("existing key '{name}'")
+                || pk.label == format!("new key '{name}' on this Mac")
+        });
+        if pending_matches {
+            app.agent_key = None;
+            if let Some(menu) = app.agent_key_menu.as_mut() {
+                if let Some(note) = menu.info.as_mut() {
+                    note.push_str(" · pending key selection cleared");
+                }
+            }
+        }
+    }
+}
+
+fn finish_agent_done(
+    app: &mut App,
+    idx: usize,
+    kind: AgentJobKind,
+    report: AgentReport,
+    outcome: Option<OpOutcome>,
+    probe: Option<AgentProbe>,
+    retry_key: Option<PendingKey>,
+) {
+    if app
+        .agent_busy
+        .as_ref()
+        .is_some_and(|b| b.idx == idx && b.kind == kind)
+    {
+        app.agent_busy = None;
+    }
+    let threshold = app.agent_seq.load(Ordering::Relaxed).saturating_add(1);
+    if let Some(m) = app.agent_min_seq.get_mut(idx) {
+        *m = threshold;
+    }
+    if let Some(h) = app.hosts.get_mut(idx) {
+        if let Some(o) = &outcome {
+            apply_net_outcome(h, o);
+        }
+        if let Some(p) = probe {
+            let st = h.agent.get_or_insert_with(AgentState::new);
+            st.last = Some(p);
+            st.checked_at = Some(chrono::Local::now().format("%H:%M:%S").to_string());
+            st.checking = false;
+        }
+    }
+    let ok = report.ok();
+    // Transient selections do not outlive the job. On a failed Apply keep the
+    // gateway key (including a newly created secret) in memory so the next
+    // Apply retry reuses it instead of leaving an unusable orphan local key;
+    // success, Update, workspace close and process exit all clear it.
+    match kind {
+        AgentJobKind::Apply => {
+            app.agent_key = if !ok { retry_key } else { None };
+        }
+        AgentJobKind::Update => app.agent_key = None,
+        // A proxy change must not consume a gateway key picked for the next
+        // Apply or clear the user's transient Apply checks.
+        AgentJobKind::HarnessProxy => {}
+    }
+    let key_retained = app.agent_key.is_some();
+    if kind != AgentJobKind::HarnessProxy {
+        app.agent_checked.clear();
+        app.agent_models.clear();
+    }
+    let alias = app
+        .hosts
+        .get(idx)
+        .map(|h| h.label())
+        .unwrap_or_else(|| format!("#{}", idx + 1));
+    let msg = if ok {
+        format!("{alias} {}: done", kind.verb())
+    } else {
+        format!(
+            "{alias} {}: {} step(s) failed{}",
+            kind.verb(),
+            report.failures(),
+            if kind == AgentJobKind::Apply && key_retained {
+                " · gateway key retained in memory for retry"
+            } else {
+                ""
+            }
+        )
+    };
+    app.notice = Some((
+        msg,
+        if ok { Tone::Green } else { Tone::Red },
+        Instant::now(),
+        Duration::from_secs(10),
+    ));
+    app.agent_report = Some(report);
+}
+
+fn start_pending_agent_job(app: &mut App, tx: &Sender<Msg>) {
+    let Some(job) = app.pending_agent.take() else {
+        return;
+    };
+    let Some(host) = app.hosts.get(job.idx) else {
+        return;
+    };
+    let idx = job.idx;
+    let kind = job.kind;
+    let install_proxy = job.install_proxy;
+    let harness_job = job.harness;
+    let alias = host.label();
+    let before_version = host
+        .agent
+        .as_ref()
+        .and_then(|s| s.last.as_ref())
+        .and_then(|p| p.version().map(str::to_string));
+    let pending_key: Option<PendingKey> = app.agent_key.take();
+    let key_spec: Option<(String, KeySpec)> = pending_key
+        .as_ref()
+        .map(|k| (k.label.clone(), k.spec.clone()));
+    let rows = host
+        .agent
+        .as_ref()
+        .and_then(|s| s.last.as_ref())
+        .map(|p| p.rows_or_core())
+        .unwrap_or_else(agent::core_agent_rows);
+    let mut checked: Vec<String> = rows
+        .iter()
+        .filter(|r| app.agent_checked.contains(&r.id))
+        .map(|r| r.id.clone())
+        .collect();
+    let mut extras: Vec<String> = app
+        .agent_checked
+        .iter()
+        .filter(|id| !rows.iter().any(|r| &r.id == *id))
+        .cloned()
+        .collect();
+    extras.sort();
+    checked.extend(extras);
+    let models = app.agent_models.clone();
+    let install_proxy_ids: Vec<String> = if kind == AgentJobKind::Apply && install_proxy {
+        rows.iter()
+            .filter(|r| {
+                checked.contains(&r.id)
+                    && !r.installed
+                    && harness_proxy::supports_install_proxy(&r.id)
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let harness_env_rel = harness_proxy::safe_env_rel(&app.cfg.local.proxy.remote_env).to_string();
+    let harness_local_hint = harness_local_port(host);
+    let proxy_port = agent_ui::usable_proxy_port(host, &app.cfg);
+    let tunnel_ok = host
+        .magpie
+        .as_ref()
+        .and_then(|m| m.remote.last.as_ref())
+        .is_some_and(|p| p.tunnel_reachable());
+    let magpie_initial = host.magpie.clone();
+    let upstream_port = app.cfg.local.magpie.upstream_port().unwrap_or(3425);
+    let tunnel_port = host
+        .magpie
+        .as_ref()
+        .map(|m| m.tunnel_port(&app.cfg.local.magpie, &alias))
+        .unwrap_or_else(|| app.cfg.local.magpie.port_for(&alias));
+    let names: Vec<String> = app.hosts.iter().map(|h| h.alias.clone()).collect();
+    let opts = app.opts.clone();
+    let ssh_config = app.cfg.ssh_config.clone();
+    let magpie_settings = app.cfg.local.magpie.clone();
+    let proxy_settings = app.cfg.local.proxy.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.agent_busy = Some(AgentBusy {
+        idx,
+        alias: alias.clone(),
+        kind,
+        started: Instant::now(),
+        progress: "starting…".into(),
+        history: Vec::new(),
+        cancel: cancel.clone(),
+    });
+    // Checkboxes and model picks are transient and the key secret moves into
+    // the worker only.
+    app.agent_checked.clear();
+    app.agent_models.clear();
+    let tx_thread = tx.clone();
+    let tx_prog = tx.clone();
+    std::thread::spawn(move || {
+        let mut retry_key = pending_key;
+        let progress = move |msg: &str| {
+            let _ = tx_prog.send(Msg::AgentProgress(idx, msg.to_string()));
+        };
+        // Proxy-first: if the net view has not confirmed a usable remote
+        // proxy yet, run one isolated read-only probe instead of assuming
+        // direct. Only when no proxy checks out do the scripts go direct.
+        let proxy_port = if proxy_port.is_some() {
+            proxy_port
+        } else {
+            progress("Checking proxy availability");
+            let p = proxy::probe_remote(&alias, &opts, &proxy_settings.remote_env, None);
+            agent::proxy_port_for_probe(Some(&p))
+        };
+        let mut outcome: Option<OpOutcome> = None;
+        let mut final_probe: Option<AgentProbe> = None;
+        let report = match kind {
+            AgentJobKind::HarnessProxy => {
+                if let Some(hjob) = harness_job {
+                    progress("Checking configured remote proxy port");
+                    let hp = harness_proxy::probe_remote(&alias, &opts, &harness_env_rel);
+                    let port = hp.proxy_env_port.or(hjob.local_hint).or(hjob.port);
+                    let exec = SshExec {
+                        opts: &opts,
+                        cancel: Some(cancel.clone()),
+                    };
+                    harness_proxy::apply_remote(
+                        &exec,
+                        &alias,
+                        port,
+                        &hjob.set,
+                        &hjob.remove,
+                        hjob.restart_codex_daemon,
+                        &harness_env_rel,
+                        &progress,
+                    )
+                } else {
+                    AgentReport {
+                        title: format!("Harness proxy · {alias}"),
+                        steps: vec![Step {
+                            ok: false,
+                            text: "internal error: missing harness proxy job".into(),
+                        }],
+                        manual: Vec::new(),
+                        notes: Vec::new(),
+                    }
+                }
+            }
+            AgentJobKind::Update => {
+                progress("Updating Magpie");
+                let exec = SshExec {
+                    opts: &opts,
+                    cancel: Some(cancel.clone()),
+                };
+                let mut rep = agent_ops::update_remote(&exec, &alias, proxy_port, &progress);
+                if !cancel.load(Ordering::Relaxed) {
+                    progress("Verifying agent state");
+                    let after = agent::probe_remote(&alias, &opts, tunnel_port, upstream_port);
+                    let update_ok = rep.steps.iter().all(|s| s.ok);
+                    let (vsteps, notes) = agent_ops::update_verification(
+                        before_version.as_deref(),
+                        update_ok,
+                        &after,
+                        proxy_port,
+                    );
+                    rep.steps.extend(vsteps);
+                    rep.notes.extend(notes);
+                    final_probe = Some(after);
+                }
+                rep
+            }
+            AgentJobKind::Apply => {
+                let mut early: Option<AgentReport> = None;
+                if !tunnel_ok {
+                    progress("Ensuring Magpie tunnel");
+                    let ctx = OpContext::magpie(
+                        magpie_settings.clone(),
+                        proxy_settings.clone(),
+                        opts.clone(),
+                        ssh_config.clone(),
+                        names.clone(),
+                    );
+                    match agent_ops::ensure_tunnel(&ctx, idx, magpie_initial.as_ref()) {
+                        Ok(o) => {
+                            let failure = if o.kind == OpKind::Fail {
+                                Some(o.message.clone())
+                            } else {
+                                None
+                            };
+                            outcome = Some(o);
+                            if let Some(msg) = failure {
+                                early = Some(AgentReport {
+                                    title: format!("Apply · {alias}"),
+                                    steps: vec![Step {
+                                        ok: false,
+                                        text: format!("Magpie tunnel: {msg}"),
+                                    }],
+                                    manual: agent_ops::manual_apply_guide(
+                                        tunnel_port,
+                                        proxy_port,
+                                        &checked,
+                                        &models,
+                                        None,
+                                    ),
+                                    notes: Vec::new(),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            early = Some(AgentReport {
+                                title: format!("Apply · {alias}"),
+                                steps: vec![Step {
+                                    ok: false,
+                                    text: format!("Magpie tunnel: {e}"),
+                                }],
+                                manual: agent_ops::manual_apply_guide(
+                                    tunnel_port,
+                                    proxy_port,
+                                    &checked,
+                                    &models,
+                                    None,
+                                ),
+                                notes: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) && early.is_none() {
+                    early = Some(AgentReport {
+                        title: format!("Apply · {alias}"),
+                        steps: vec![Step {
+                            ok: false,
+                            text: "Cancelled by Ctrl-C before Magpie/provider changes".into(),
+                        }],
+                        manual: agent_ops::manual_apply_guide(
+                            tunnel_port,
+                            proxy_port,
+                            &checked,
+                            &models,
+                            None,
+                        ),
+                        notes: Vec::new(),
+                    });
+                }
+                if let Some(rep) = early {
+                    rep
+                } else {
+                    progress("Reading remote agent state");
+                    let before = agent::probe_remote(&alias, &opts, tunnel_port, upstream_port);
+                    if cancel.load(Ordering::Relaxed) {
+                        final_probe = Some(before.clone());
+                        AgentReport {
+                            title: format!("Apply · {alias}"),
+                            steps: vec![Step {
+                                ok: false,
+                                text: "Cancelled by Ctrl-C before making remote changes".into(),
+                            }],
+                            manual: agent_ops::manual_apply_guide(
+                                tunnel_port,
+                                proxy_port,
+                                &checked,
+                                &models,
+                                Some(&before),
+                            ),
+                            notes: Vec::new(),
+                        }
+                    } else if let Some(err) = before.ssh_error.clone() {
+                        let manual = agent_ops::manual_apply_guide(
+                            tunnel_port,
+                            proxy_port,
+                            &checked,
+                            &models,
+                            Some(&before),
+                        );
+                        final_probe = Some(before);
+                        AgentReport {
+                            title: format!("Apply · {alias}"),
+                            steps: vec![Step {
+                                ok: false,
+                                text: format!("Remote probe: {err}"),
+                            }],
+                            manual,
+                            notes: Vec::new(),
+                        }
+                    } else {
+                        let key_res: Result<Option<KeyMaterial>, String> = match key_spec {
+                            None => Ok(None),
+                            Some((label, KeySpec::Existing { secret }))
+                            | Some((label, KeySpec::Created { secret, .. })) => {
+                                Ok(Some(KeyMaterial { label, secret }))
+                            }
+                            Some((label, KeySpec::Create { name })) => {
+                                progress("Creating gateway key on this Mac");
+                                match agent_ops::create_local_key(&name) {
+                                    Ok(secret) => {
+                                        retry_key = Some(PendingKey {
+                                            label: label.clone(),
+                                            spec: KeySpec::Created {
+                                                secret: secret.clone(),
+                                            },
+                                        });
+                                        Ok(Some(KeyMaterial { label, secret }))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        };
+                        match key_res {
+                            Err(e) => AgentReport {
+                                title: format!("Apply · {alias}"),
+                                steps: vec![Step {
+                                    ok: false,
+                                    text: format!("Gateway key on this Mac: {e}"),
+                                }],
+                                manual: agent_ops::manual_apply_guide(
+                                    tunnel_port,
+                                    proxy_port,
+                                    &checked,
+                                    &models,
+                                    Some(&before),
+                                ),
+                                notes: Vec::new(),
+                            },
+                            Ok(key) => {
+                                let exec = SshExec {
+                                    opts: &opts,
+                                    cancel: Some(cancel.clone()),
+                                };
+                                let cancel_fresh = cancel.clone();
+                                let fresh = || {
+                                    if cancel_fresh.load(Ordering::Relaxed) {
+                                        return None;
+                                    }
+                                    let p = agent::probe_remote(
+                                        &alias,
+                                        &opts,
+                                        tunnel_port,
+                                        upstream_port,
+                                    );
+                                    if p.ssh_error.is_none() {
+                                        Some(p)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                progress("Applying agent configuration");
+                                let mut rep = agent_ops::apply_remote(
+                                    &exec,
+                                    &alias,
+                                    tunnel_port,
+                                    proxy_port,
+                                    &before,
+                                    &checked,
+                                    &models,
+                                    key.as_ref(),
+                                    Some(&fresh),
+                                    &progress,
+                                );
+                                if !cancel.load(Ordering::Relaxed) {
+                                    progress("Verifying agent state");
+                                    final_probe = Some(agent::probe_remote(
+                                        &alias,
+                                        &opts,
+                                        tunnel_port,
+                                        upstream_port,
+                                    ));
+                                }
+                                if !cancel.load(Ordering::Relaxed)
+                                    && rep.ok()
+                                    && !install_proxy_ids.is_empty()
+                                {
+                                    let installed_now: Vec<String> = install_proxy_ids
+                                        .iter()
+                                        .filter(|id| {
+                                            final_probe.as_ref().is_some_and(|p| {
+                                                p.rows_or_core()
+                                                    .iter()
+                                                    .any(|r| &r.id == *id && r.installed)
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if !installed_now.is_empty() {
+                                        progress("Checking harness proxy settings");
+                                        let hp = harness_proxy::probe_remote(
+                                            &alias,
+                                            &opts,
+                                            &harness_env_rel,
+                                        );
+                                        let port = hp.proxy_env_port.or(harness_local_hint);
+                                        let hp_exec = SshExec {
+                                            opts: &opts,
+                                            cancel: Some(cancel.clone()),
+                                        };
+                                        let hp_rep = harness_proxy::apply_remote(
+                                            &hp_exec,
+                                            &alias,
+                                            port,
+                                            &installed_now,
+                                            &[],
+                                            false,
+                                            &harness_env_rel,
+                                            &progress,
+                                        );
+                                        rep.steps.extend(hp_rep.steps);
+                                        rep.notes.extend(hp_rep.notes);
+                                    }
+                                }
+                                rep
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let keep_retry = kind == AgentJobKind::Apply && !report.ok();
+        let retry_key = if keep_retry { retry_key } else { None };
+        let _ = tx_thread.send(Msg::AgentDone(
+            idx,
+            kind,
+            Box::new(report),
+            outcome.map(Box::new),
+            final_probe.map(Box::new),
+            retry_key,
+        ));
+    });
+}
+
+fn agent_title_line(cfg: &Config, hosts: &[Host], width: usize) -> StyledLine {
+    let visible: Vec<&Host> = hosts
+        .iter()
+        .filter(|h| model::host_visible(h, &cfg.filter, &cfg.exclude))
+        .collect();
+    let total = visible.len();
+    let mut with_data = 0usize;
+    let mut installed = 0usize;
+    let mut running = 0usize;
+    let mut provider_ready = 0usize;
+    let mut issues = 0usize;
+    for h in &visible {
+        let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) else {
+            continue;
+        };
+        if probe.ssh_error.is_some() {
+            issues += 1;
+            with_data += 1;
+            continue;
+        }
+        with_data += 1;
+        if probe.installed() {
+            installed += 1;
+        }
+        if probe.running() {
+            running += 1;
+        }
+        let tunnel_port = h
+            .magpie
+            .as_ref()
+            .map(|m| m.tunnel_port(&cfg.local.magpie, &h.alias))
+            .unwrap_or_else(|| cfg.local.magpie.port_for(&h.alias));
+        let proxy_port = agent_ui::usable_proxy_port(h, cfg);
+        let warnings = probe.warnings(tunnel_port, proxy_port);
+        let host_provider_ready = probe.installed()
+            && probe.running()
+            && matches!(probe.provider, ProviderCheck::Points)
+            && probe.provider_key_set
+            && !probe.provider_models.is_empty();
+        if host_provider_ready {
+            provider_ready += 1;
+        }
+        let daemon_issue = probe.daemon_installed && !probe.daemon_active();
+        if !host_provider_ready || daemon_issue || !warnings.is_empty() {
+            issues += 1;
+        }
+    }
+    let mut line = StyledLine::new();
+    line.push(render::Seg::new(&cfg.prog, Tone::Bold));
+    line.push(render::Seg::new(
+        format!("  {}", chrono::Local::now().format("%H:%M:%S")),
+        Tone::Dim,
+    ));
+    line.push(render::Seg::new("  ·  ", Tone::Faint));
+    line.push(render::Seg::new(
+        format!("{total} host{}", if total == 1 { "" } else { "s" }),
+        Tone::Dim,
+    ));
+    if with_data == 0 && total > 0 {
+        line.push(render::Seg::new("  ·  ", Tone::Faint));
+        line.push(render::Seg::new("checking…", Tone::Dim));
+    } else {
+        line.push(render::Seg::new("  ·  ", Tone::Faint));
+        line.push(render::Seg::new(
+            format!("magpie {installed}/{total} installed"),
+            Tone::Dim,
+        ));
+        line.push(render::Seg::new("  ·  ", Tone::Faint));
+        line.push(render::Seg::new(
+            format!("{running} running"),
+            if running > 0 { Tone::Green } else { Tone::Dim },
+        ));
+        line.push(render::Seg::new("  ·  ", Tone::Faint));
+        line.push(render::Seg::new(
+            format!("{provider_ready} provider ready"),
+            if provider_ready == total && total > 0 {
+                Tone::Green
+            } else {
+                Tone::Dim
+            },
+        ));
+        if issues > 0 {
+            line.push(render::Seg::new("  ·  ", Tone::Faint));
+            line.push(render::Seg::new(
+                format!("{issues} need attention"),
+                Tone::Yellow,
+            ));
+        }
+    }
+    if let Some(p) = cfg.filter.as_deref().filter(|p| !p.trim().is_empty()) {
+        line.push(render::Seg::new(format!("  · filter \"{p}\""), Tone::Dim));
+    }
+    if !cfg.exclude.is_empty() {
+        line.push(render::Seg::new(
+            format!("  · hide \"{}\"", cfg.exclude.join(",")),
+            Tone::Dim,
+        ));
+    }
+    let optional = line.segs.len();
+    if cfg.watch {
+        line.push(render::Seg::new("  r refresh  q quit", Tone::Dim));
+    }
+    let mut total_w: usize = line.segs.iter().map(render::Seg::width).sum();
+    while total_w > width && line.segs.len() > optional {
+        if let Some(s) = line.segs.pop() {
+            total_w = total_w.saturating_sub(s.width());
+        }
+    }
+    line
+}
+
+fn run_tui_handoff(
+    terminal: &mut ratatui::Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    req: TuiRequest,
+    force_refresh: &Arc<AtomicBool>,
+    proxy_refresh: &Arc<AtomicBool>,
+    agent_refresh: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    );
+    let _ = terminal.show_cursor();
+    let _ = io::stdout().flush();
+    let res = agent_ops::run_magpie_tui(
+        &app.opts,
+        &req.alias,
+        req.program.as_deref(),
+        req.proxy_port,
+    );
+    let _ = enable_raw_mode();
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    );
+    let _ = terminal.hide_cursor();
+    let _ = terminal.clear();
+    let (msg, tone) = match res {
+        Ok(()) => (format!("{}: magpie tui closed", req.alias), Tone::Green),
+        Err(e) => (format!("{}: {e}", req.alias), Tone::Red),
+    };
+    app.notice = Some((msg, tone, Instant::now(), Duration::from_secs(8)));
+    force_refresh.store(true, Ordering::Relaxed);
+    proxy_refresh.store(true, Ordering::Relaxed);
+    agent_refresh.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Agent probes are read-only and on demand: one baseline pass, then only on
+/// `r` or after an operation. Results carry a sequence number so a slow check
+/// that started before an operation cannot overwrite its fresher probe.
+#[allow(clippy::too_many_arguments)]
+fn agent_watch_thread(
+    cfg: &Config,
+    names: &[String],
+    initial_magpie: Vec<LocalService>,
+    opts: &SshOpts,
+    tx: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
+    seq_counter: Arc<AtomicU64>,
+) {
+    let magpie_settings = &cfg.local.magpie;
+    let upstream_port = magpie_settings.upstream_port().unwrap_or(3425);
+    let n = names.len();
+    let mut local_magpies = initial_magpie;
+    if local_magpies.len() != n {
+        local_magpies = magpie::scan_local(names, magpie_settings);
+    }
+    let mut queue: VecDeque<usize> = (0..n).collect();
+    let mut queued: HashSet<usize> = (0..n).collect();
+    let mut in_flight: HashSet<usize> = HashSet::new();
+    struct Pending {
+        i: usize,
+        handle: std::thread::JoinHandle<()>,
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let mut k = 0;
+        while k < pending.len() {
+            if pending[k].handle.is_finished() {
+                let p = pending.swap_remove(k);
+                in_flight.remove(&p.i);
+                let _ = p.handle.join();
+            } else {
+                k += 1;
+            }
+        }
+        if refresh.swap(false, Ordering::Relaxed) {
+            local_magpies = magpie::scan_local(names, magpie_settings);
+            for i in 0..n {
+                if queued.insert(i) {
+                    queue.push_back(i);
+                }
+            }
+        }
+        while pending.len() < MAX_CONCURRENT_PROBES {
+            let Some(i) = queue.pop_front() else {
+                break;
+            };
+            queued.remove(&i);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if in_flight.contains(&i) {
+                queued.insert(i);
+                queue.push_back(i);
+                if queue.iter().all(|j| in_flight.contains(j)) {
+                    break;
+                }
+                continue;
+            }
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = tx.send(Msg::AgentChecking(i, seq, true));
+            let alias = names[i].clone();
+            let port = local_magpies
+                .get(i)
+                .and_then(|l| l.port())
+                .unwrap_or_else(|| magpie_settings.port_for(&alias));
+            let opts2 = opts.clone();
+            let tx2 = tx.clone();
+            in_flight.insert(i);
+            let handle = std::thread::spawn(move || {
+                let probe = agent::probe_remote(&alias, &opts2, port, upstream_port);
+                let at = chrono::Local::now().format("%H:%M:%S").to_string();
+                let _ = tx2.send(Msg::AgentRemote(i, seq, Box::new(probe), at));
+            });
+            pending.push(Pending { i, handle });
+        }
+        let mut left = 100u64;
+        while left > 0 && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(left.min(50)));
+            left = left.saturating_sub(50);
+        }
+    }
+}
+
 impl App<'_> {
+    fn net_seq_ok(&self, idx: usize, channel: NetChannel, seq: u64) -> bool {
+        seq >= self
+            .proxy_min_seq
+            .get(idx)
+            .map(|m| m[channel.index()])
+            .unwrap_or(0)
+            && !self
+                .net_busy
+                .as_ref()
+                .is_some_and(|b| b.idx == idx && b.channel == channel)
+    }
+
+    /// Two selectable rows per visible host: proxy, then magpie.
+    fn visible_net_count(&self) -> usize {
+        self.hosts
+            .iter()
+            .filter(|h| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
+            .count()
+            * NetChannel::ALL.len()
+    }
+
+    fn clamp_net_selection(&mut self) {
+        let n = self.visible_net_count();
+        if n == 0 {
+            self.net_selected = 0;
+        } else if self.net_selected >= n {
+            self.net_selected = n - 1;
+        }
+    }
+
+    fn move_net_selection(&mut self, delta: isize) {
+        let n = self.visible_net_count();
+        if n == 0 {
+            self.net_selected = 0;
+            return;
+        }
+        self.clamp_net_selection();
+        let cur = self.net_selected;
+        self.net_selected = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta as usize).min(n - 1)
+        };
+    }
+
+    fn request_net_action(&mut self, action: NetAction) {
+        let visible: Vec<usize> = self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
+            .map(|(i, _)| i)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        self.clamp_net_selection();
+        let host_pos = self.net_selected / NetChannel::ALL.len();
+        let channel = NetChannel::ALL[self.net_selected % NetChannel::ALL.len()];
+        let Some(&idx) = visible.get(host_pos) else {
+            return;
+        };
+        self.request_net_action_for(idx, channel, action);
+    }
+
+    fn request_net_action_for(&mut self, idx: usize, channel: NetChannel, action: NetAction) {
+        let Some(host) = self.hosts.get(idx) else {
+            return;
+        };
+        let alias = host.alias.clone();
+        let wrapper_dir = proxy_ops::default_wrapper_dir();
+        let result = match channel {
+            NetChannel::Proxy => {
+                let settings = &self.cfg.local.proxy;
+                let local = host
+                    .proxy
+                    .as_ref()
+                    .map(|p| p.local.clone())
+                    .unwrap_or_else(|| {
+                        LocalService::missing(format!("{}.{}", settings.label, alias))
+                    });
+                let used_ports: HashSet<u16> = self
+                    .hosts
+                    .iter()
+                    .filter_map(|h| h.proxy.as_ref())
+                    .filter_map(|p| p.local.port())
+                    .collect();
+                proxy_ops::plan_action(
+                    action,
+                    &alias,
+                    &local,
+                    host.proxy.as_ref(),
+                    settings,
+                    &used_ports,
+                    &wrapper_dir,
+                )
+            }
+            NetChannel::Magpie => {
+                let settings = &self.cfg.local.magpie;
+                let local = host
+                    .magpie
+                    .as_ref()
+                    .map(|m| m.local.clone())
+                    .unwrap_or_else(|| {
+                        LocalService::missing(format!("{}.{}", settings.label, alias))
+                    });
+                proxy_ops::plan_magpie_action(
+                    action,
+                    &alias,
+                    &local,
+                    host.magpie.as_ref(),
+                    settings,
+                    &wrapper_dir,
+                )
+            }
+        };
+        match result {
+            Ok(plan) => {
+                self.net_confirm = Some(NetConfirm {
+                    idx,
+                    channel,
+                    alias,
+                    action,
+                    plan,
+                });
+            }
+            Err(e) => {
+                self.notice = Some((
+                    format!("{alias} {}: {e}", channel.label()),
+                    Tone::Yellow,
+                    Instant::now(),
+                    Duration::from_secs(6),
+                ));
+            }
+        }
+    }
+
+    fn modal_locked(&self) -> bool {
+        self.net_busy.is_some()
+            || self.agent_busy.is_some()
+            || self.net_confirm.is_some()
+            || self.agent_confirm.is_some()
+            || self.harness_proxy_panel.is_some()
+            || self.harness_proxy_confirm.is_some()
+            || self.agent_key_menu.is_some()
+            || self.agent_model_picker.is_some()
+            || self.agent_tui_confirm.is_some()
+            || self.agent_update_confirm.is_some()
+            || self.agent_report.is_some()
+            || self.filter_input.is_some()
+    }
+
+    fn visible_host_indices(&self) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn move_agent_selection(&mut self, delta: isize) {
+        let n = self.visible_host_indices().len();
+        if n == 0 {
+            self.agent_selected = 0;
+            return;
+        }
+        if self.agent_selected >= n {
+            self.agent_selected = n - 1;
+        }
+        let cur = self.agent_selected;
+        self.agent_selected = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta as usize).min(n - 1)
+        };
+    }
+
+    fn open_selected_host(&mut self, tab: WorkspaceTab) {
+        let visible = self.visible_host_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let idx = visible[self.agent_selected.min(visible.len() - 1)];
+        self.open_workspace_tab(idx, tab);
+    }
+
+    /// Visible hosts in the host-resource views (online or offline): an
+    /// offline host can still be inspected in its workspace.
+    fn host_indices(&self) -> Vec<usize> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn clamp_host_selection(&mut self) -> Vec<usize> {
+        let visible = self.host_indices();
+        if visible.is_empty() {
+            self.host_selected = 0;
+        } else if self.host_selected >= visible.len() {
+            self.host_selected = visible.len() - 1;
+        }
+        visible
+    }
+
+    fn move_host_selection(&mut self, delta: isize) {
+        let visible = self.clamp_host_selection();
+        if visible.is_empty() {
+            return;
+        }
+        let cur = self.host_selected;
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta as usize).min(visible.len() - 1)
+        };
+        if next != cur {
+            self.host_selected = next;
+            self.host_scroll = true;
+        }
+    }
+
+    fn selected_host_alias(&mut self) -> Option<String> {
+        let visible = self.clamp_host_selection();
+        let idx = *visible.get(self.host_selected)?;
+        self.hosts.get(idx).map(|h| h.alias.clone())
+    }
+
+    fn open_selected_list_host(&mut self) {
+        let visible = self.clamp_host_selection();
+        let Some(&idx) = visible.get(self.host_selected) else {
+            return;
+        };
+        self.open_workspace_tab(idx, WorkspaceTab::Overview);
+    }
+
+    #[cfg(test)]
+    fn open_workspace(&mut self, idx: usize) {
+        self.open_workspace_tab(idx, WorkspaceTab::Agent);
+    }
+
+    fn open_workspace_tab(&mut self, idx: usize, tab: WorkspaceTab) {
+        self.workspace = Some(AgentWorkspace {
+            idx,
+            tab,
+            selected_agent: 0,
+            selected_channel: 0,
+        });
+        self.workspace_probe_due = true;
+        self.workspace_probe_last = None;
+        self.workspace_agent_due = true;
+        self.workspace_skip.store(idx, Ordering::Relaxed);
+        self.agent_checked.clear();
+        self.agent_models.clear();
+        self.agent_key = None;
+        self.agent_model_picker = None;
+        self.agent_confirm = None;
+        self.agent_tui_confirm = None;
+        self.agent_update_confirm = None;
+        self.harness_proxy_panel = None;
+        self.harness_proxy_confirm = None;
+        self.scroll = 0;
+    }
+
+    fn close_workspace(&mut self) {
+        self.workspace = None;
+        self.workspace_probe_due = false;
+        self.workspace_probe_last = None;
+        self.workspace_agent_due = false;
+        self.workspace_skip.store(usize::MAX, Ordering::Relaxed);
+        self.agent_checked.clear();
+        self.agent_models.clear();
+        self.agent_key = None;
+        self.agent_model_picker = None;
+        self.agent_confirm = None;
+        self.agent_tui_confirm = None;
+        self.agent_update_confirm = None;
+        self.harness_proxy_panel = None;
+        self.harness_proxy_confirm = None;
+        self.scroll = 0;
+    }
+
+    fn workspace_host(&self) -> Option<(usize, &Host)> {
+        let ws = self.workspace.as_ref()?;
+        self.hosts.get(ws.idx).map(|h| (ws.idx, h))
+    }
+
+    fn probe_for_workspace(&self) -> Option<AgentProbe> {
+        let (_, h) = self.workspace_host()?;
+        h.agent
+            .as_ref()?
+            .last
+            .clone()
+            .filter(|p| p.ssh_error.is_none())
+    }
+
+    /// Harness rows shown in the workspace: the last probe's rows (the four
+    /// core harnesses plus any extra `magpie ls` detections) or the core rows
+    /// before the first probe.
+    fn workspace_agent_rows(&self) -> Vec<agent::AgentRow> {
+        self.probe_for_workspace()
+            .map(|p| p.rows_or_core())
+            .unwrap_or_else(agent::core_agent_rows)
+    }
+
+    fn open_harness_proxy_panel(&mut self, tx: &Sender<Msg>) {
+        let Some((idx, alias)) = self.workspace_host().map(|(i, h)| (i, h.label())) else {
+            return;
+        };
+        if self
+            .workspace
+            .as_ref()
+            .is_none_or(|w| w.tab != WorkspaceTab::Agent)
+        {
+            return;
+        }
+        let mut set = HashSet::new();
+        for id in harness_proxy::DEFAULT_SELECTED {
+            set.insert(id.to_string());
+        }
+        self.harness_proxy_panel = Some(HarnessProxyPanel {
+            idx,
+            alias,
+            loading: false,
+            probe: None,
+            set,
+            remove: HashSet::new(),
+            selected: 0,
+            request_seq: 0,
+        });
+        self.harness_proxy_confirm = None;
+        refresh_harness_proxy_probe(self, idx, tx);
+    }
+
+    fn open_key_menu(&mut self, then_apply: bool, tx: &Sender<Msg>) {
+        self.agent_key_menu = Some(AgentKeyMenu {
+            then_apply,
+            stage: KeyMenuStage::List,
+            selected: 0,
+            custom_input: String::new(),
+            secret_input: String::new(),
+            existing_label: String::new(),
+            keys: Vec::new(),
+            loading: true,
+            error: None,
+            info: None,
+            remove_target: None,
+            removing: false,
+        });
+        let tx = tx.clone();
+        let program = agent::local_magpie_program();
+        std::thread::spawn(move || {
+            let res = agent::list_local_gateway_keys(&program, Duration::from_secs(10));
+            let _ = tx.send(Msg::AgentKeysLoaded(res));
+        });
+    }
+
+    fn request_apply(&mut self, tx: &Sender<Msg>) {
+        let Some((idx, probe)) = self.workspace_host().and_then(|(i, h)| {
+            h.agent
+                .as_ref()?
+                .last
+                .clone()
+                .filter(|p| p.ssh_error.is_none())
+                .map(|p| (i, p))
+        }) else {
+            self.notice = Some((
+                "no agent data yet: wait for the probe or press r".into(),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(4),
+            ));
+            return;
+        };
+        let needs_key = matches!(probe.provider, ProviderCheck::Missing) || !probe.provider_key_set;
+        if needs_key && self.agent_key.is_none() {
+            self.open_key_menu(true, tx);
+            return;
+        }
+        self.agent_confirm = Some(AgentConfirm {
+            idx,
+            install_proxy: true,
+        });
+    }
+
+    fn request_tui(&mut self) {
+        let Some((_, h)) = self.workspace_host() else {
+            return;
+        };
+        let Some(probe) = h.agent.as_ref().and_then(|s| s.last.as_ref()) else {
+            return;
+        };
+        if probe.ssh_error.is_some() {
+            return;
+        }
+        if !probe.installed() {
+            self.notice = Some((
+                format!(
+                    "{}: Magpie is not installed yet (press a to Apply)",
+                    h.label()
+                ),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
+            return;
+        }
+        let alias = h.label();
+        let program = probe.magpie_bin.clone();
+        let proxy_port = agent_ui::usable_proxy_port(h, &self.cfg);
+        if !probe.daemon_active() {
+            self.agent_tui_confirm = Some(AgentTuiConfirm {
+                alias,
+                program,
+                proxy_port,
+            });
+        } else {
+            self.tui_request = Some(TuiRequest {
+                alias,
+                program,
+                proxy_port,
+            });
+        }
+    }
+
+    fn request_update(&mut self) {
+        let Some((idx, h)) = self.workspace_host() else {
+            return;
+        };
+        let installed = h
+            .agent
+            .as_ref()
+            .and_then(|s| s.last.as_ref())
+            .filter(|p| p.ssh_error.is_none())
+            .is_some_and(|p| p.installed());
+        if !installed {
+            self.notice = Some((
+                format!(
+                    "{}: Magpie is not installed yet (press a to Apply)",
+                    h.label()
+                ),
+                Tone::Yellow,
+                Instant::now(),
+                Duration::from_secs(5),
+            ));
+            return;
+        }
+        self.agent_update_confirm = Some(AgentUpdateConfirm {
+            idx,
+            alias: h.label(),
+        });
+    }
+
+    fn model_options(&self, agent_id: &str) -> Vec<Option<String>> {
+        let _ = agent_id;
+        let mut out = vec![None];
+        if let Some(probe) = self.probe_for_workspace() {
+            out.extend(
+                probe
+                    .provider_models
+                    .iter()
+                    .filter(|m| m.starts_with("mac/"))
+                    .cloned()
+                    .map(Some),
+            );
+        }
+        out
+    }
+
+    fn open_model_picker(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let rows = self.workspace_agent_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let row = &rows[ws.selected_agent.min(rows.len() - 1)];
+        let agent_id = row.id.clone();
+        let agent_name = agent_ui::row_display_name(row).to_string();
+        let options = self.model_options(&agent_id);
+        let selected = match self.agent_models.get(&agent_id) {
+            Some(m) => options
+                .iter()
+                .position(|o| o.as_deref() == Some(m.as_str()))
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.agent_model_picker = Some(AgentModelPicker {
+            agent_id,
+            agent_name,
+            selected,
+        });
+    }
+
     fn change_need(&mut self, delta: i64) {
         let next = self.need_mib.saturating_add(delta).max(0);
         if next != self.need_mib {
@@ -825,8 +4308,18 @@ impl App<'_> {
     fn copy_panel_notice(&mut self) {
         let (text, lines) = self.panel_text();
         self.notice = Some(match set_clipboard(&text) {
-            Ok(()) => (format!("copied {lines} lines"), Tone::Green, Instant::now()),
-            Err(e) => (format!("copy failed: {e}"), Tone::Red, Instant::now()),
+            Ok(()) => (
+                format!("copied {lines} lines"),
+                Tone::Green,
+                Instant::now(),
+                Duration::from_secs(3),
+            ),
+            Err(e) => (
+                format!("copy failed: {e}"),
+                Tone::Red,
+                Instant::now(),
+                Duration::from_secs(3),
+            ),
         });
     }
 
@@ -839,49 +4332,79 @@ impl App<'_> {
             .iter()
             .filter(|h| model::host_visible(h, &self.cfg.filter, &self.cfg.exclude))
             .collect();
-        let online = visible.iter().filter(|h| h.online).count();
-        let need = if self.need_mib <= 0 {
-            "any".to_string()
-        } else {
-            model::size_mib(self.need_mib)
-        };
-        let (need_part, total_part) = if self.cfg.view == View::Data {
-            (String::new(), String::new())
-        } else {
-            (
-                format!("  card need {need}"),
-                if self.total_mib > 0 {
-                    format!("  total {}", model::size_mib(self.total_mib))
-                } else {
-                    String::new()
-                },
-            )
-        };
         let filter_part = self
             .cfg
             .filter
             .as_deref()
             .map(|p| format!("  filter \"{p}\""))
             .unwrap_or_default();
-        let mut out = format!(
-            "remote-state  {}  {}/{} online{}{}{}\n\n",
-            chrono::Local::now().format("%H:%M:%S"),
-            online,
-            visible.len(),
-            need_part,
-            total_part,
-            filter_part
-        );
-        let body = render::build(
-            self.cfg.view,
-            &self.hosts,
-            &self.cfg,
-            self.roles,
-            self.width,
-            self.sort_free,
-            &self.stable,
-            self.total_mib,
-        );
+        let mut out = if self.cfg.view == View::Agent || self.workspace.is_some() {
+            let title = title_line(&self.cfg, &self.hosts, 300);
+            let content: String = title.segs.iter().map(|s| s.text.as_str()).collect();
+            format!("{content}{filter_part}\n\n")
+        } else if self.cfg.view == View::Net {
+            let c = visible_proxy_counts(&self.cfg, &self.hosts);
+            let mut summary = format!("ok {}  warn {}  fail {}", c.ok, c.warn, c.fail);
+            if c.unchecked > 0 {
+                summary.push_str(&format!("  unchecked {}", c.unchecked));
+            }
+            if c.stopped > 0 {
+                summary.push_str(&format!("  stopped {}", c.stopped));
+            }
+            if c.missing > 0 {
+                summary.push_str(&format!("  none {}", c.missing));
+            }
+            format!(
+                "remote-state  {}  {}{}\n\n",
+                chrono::Local::now().format("%H:%M:%S"),
+                summary,
+                filter_part
+            )
+        } else {
+            let online = visible.iter().filter(|h| h.online).count();
+            let need = if self.need_mib <= 0 {
+                "any".to_string()
+            } else {
+                model::size_mib(self.need_mib)
+            };
+            let (need_part, total_part) = if self.cfg.view == View::Data {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!("  card need {need}"),
+                    if self.total_mib > 0 {
+                        format!("  total {}", model::size_mib(self.total_mib))
+                    } else {
+                        String::new()
+                    },
+                )
+            };
+            format!(
+                "remote-state  {}  {}/{} online{}{}{}\n\n",
+                chrono::Local::now().format("%H:%M:%S"),
+                online,
+                visible.len(),
+                need_part,
+                total_part,
+                filter_part
+            )
+        };
+        let body = if let Some(ws) = &self.workspace {
+            workspace_lines(self, ws).0
+        } else if self.cfg.view == View::Agent {
+            agent_ui::build_agent(&self.hosts, &self.cfg, self.width)
+        } else {
+            render::build(
+                self.cfg.view,
+                &self.hosts,
+                &self.cfg,
+                self.roles,
+                self.width,
+                self.sort_free,
+                &self.stable,
+                self.total_mib,
+            )
+        };
         let mut count = 0usize;
         for line in &body {
             if line.offline {
@@ -957,7 +4480,8 @@ struct HostSlot {
 /// spell the tool slows down (3x, capped at 30s) to be polite to shared login
 /// nodes; the next key or scroll, or `r`, returns to the fast cadence.
 fn effective_interval(cfg: &Config, last_input: &Mutex<Instant>) -> Duration {
-    let base = Duration::from_secs(cfg.interval.max(1));
+    let base_secs = cfg.probe_interval_secs();
+    let base = Duration::from_secs(base_secs);
     let quiet = last_input
         .lock()
         .map(|t| t.elapsed() >= Duration::from_secs(IDLE_AFTER_SECS))
@@ -965,12 +4489,23 @@ fn effective_interval(cfg: &Config, last_input: &Mutex<Instant>) -> Duration {
     if !quiet {
         return base;
     }
-    let idle = cfg
-        .interval
+    let idle = base_secs
         .saturating_mul(3)
         .min(IDLE_INTERVAL_CAP_SECS)
-        .max(cfg.interval);
+        .max(base_secs);
     Duration::from_secs(idle)
+}
+
+/// Whether a probe should include the filesystem section. The disk-only
+/// `data` view always asks (its cadence is already `disk_interval`), while
+/// GPU views refresh disks only every `disk_interval`.
+fn disk_probe_due(cfg: &Config, disk_at: Option<Instant>, now: Instant) -> bool {
+    if cfg.view == View::Data {
+        return true;
+    }
+    disk_at
+        .map(|t| now.saturating_duration_since(t).as_secs() >= cfg.disk_interval)
+        .unwrap_or(true)
 }
 
 fn offline_delay(base_secs: u64, fail_streak: u32) -> Duration {
@@ -985,6 +4520,7 @@ fn offline_delay(base_secs: u64, fail_streak: u32) -> Duration {
 /// One independent schedule per host. A slow probe delays only that host, an
 /// offline host backs off exponentially, and starting times stay staggered so
 /// a refresh never fires every SSH command at the same instant.
+#[allow(clippy::too_many_arguments)]
 fn collector(
     cfg: &Config,
     names: &[String],
@@ -993,12 +4529,10 @@ fn collector(
     stop: Arc<AtomicBool>,
     last_input: Arc<Mutex<Instant>>,
     force_refresh: Arc<AtomicBool>,
+    workspace_skip: Arc<AtomicUsize>,
 ) {
     let n = names.len();
-    let want_disk = !matches!(
-        cfg.view,
-        View::Gpu | View::Free | View::Reserve | View::When
-    );
+    let want_disk = !matches!(cfg.view, View::Gpu | View::Free | View::Net);
     let born = Instant::now();
     let mut slots: Vec<HostSlot> = (0..n)
         .map(|i| HostSlot {
@@ -1054,19 +4588,18 @@ fn collector(
             }
         }
 
-        // Start due probes, bounded concurrency, one in flight per host.
+        // Start due probes, bounded concurrency, one in flight per host. The
+        // host whose workspace is open is owned by the workspace's direct full
+        // probe; skip it here so the two probes do not race or duplicate work.
+        let skip = workspace_skip.load(Ordering::Relaxed);
         for i in 0..n {
             if pending.len() >= MAX_CONCURRENT_PROBES {
                 break;
             }
-            if slots[i].in_flight || now < slots[i].next_at {
+            if i == skip || slots[i].in_flight || now < slots[i].next_at {
                 continue;
             }
-            let disk = want_disk
-                && slots[i]
-                    .disk_at
-                    .map(|t| t.elapsed().as_secs() >= cfg.disk_interval)
-                    .unwrap_or(true);
+            let disk = want_disk && disk_probe_due(cfg, slots[i].disk_at, now);
             slots[i].in_flight = true;
             let tx = tx.clone();
             let opts = opts.clone();
@@ -1077,10 +4610,189 @@ fn collector(
                 started,
                 std::thread::spawn(move || {
                     let o = probe::run(&name, &opts, disk);
-                    let _ = tx.send(Msg::Host(i, o.clone()));
+                    let _ = tx.send(Msg::Host(i, Box::new(o.clone()), ProbeSource::Collector));
                     o
                 }),
             ));
+        }
+
+        let mut left = 100u64;
+        while left > 0 && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(left.min(50)));
+            left = left.saturating_sub(50);
+        }
+    }
+}
+
+/// Local LaunchAgent state is read once at startup, and each installed
+/// service on either channel (running or stopped) gets one baseline combined
+/// remote check. Stopped services are included because an older remote tunnel
+/// may still work. After that nothing is polled: pressing `r` rescans local
+/// state, rechecks the Mac-side gateways, and rechecks installed services once.
+fn host_needs_probe(proxy: Option<&LocalService>, magpie: Option<&LocalService>) -> bool {
+    proxy.is_some_and(|l| l.probe_token().is_some())
+        || magpie.is_some_and(|l| l.probe_token().is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_watch_thread(
+    cfg: &Config,
+    names: &[String],
+    initial_proxy: Vec<LocalService>,
+    initial_magpie: Vec<LocalService>,
+    initial_gateways: LocalGateways,
+    opts: &SshOpts,
+    tx: Sender<Msg>,
+    stop: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
+    seq_counter: Arc<AtomicU64>,
+) {
+    let proxy_settings = &cfg.local.proxy;
+    let magpie_settings = &cfg.local.magpie;
+    let n = names.len();
+    let mut current_proxy: Vec<LocalService> = initial_proxy;
+    let mut current_magpie: Vec<LocalService> = initial_magpie;
+    let mut prev_proxy: Vec<Option<LocalService>> = vec![None; n];
+    let mut prev_magpie: Vec<Option<LocalService>> = vec![None; n];
+    let _ = tx.send(Msg::LocalGateways(Box::new(initial_gateways)));
+    for i in 0..n {
+        if let Some(p) = current_proxy.get(i) {
+            prev_proxy[i] = Some(p.clone());
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = tx.send(Msg::ProxyLocal(i, seq, Box::new(p.clone())));
+        }
+        if let Some(m) = current_magpie.get(i) {
+            prev_magpie[i] = Some(m.clone());
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = tx.send(Msg::MagpieLocal(i, seq, Box::new(m.clone())));
+        }
+    }
+
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut queued: HashSet<usize> = HashSet::new();
+    let mut in_flight: HashSet<usize> = HashSet::new();
+    struct Pending {
+        i: usize,
+        handle: std::thread::JoinHandle<()>,
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+
+    // Baseline: every installed service on either channel is checked once.
+    for i in 0..n {
+        if host_needs_probe(current_proxy.get(i), current_magpie.get(i)) && queued.insert(i) {
+            queue.push_back(i);
+        }
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut k = 0;
+        while k < pending.len() {
+            if pending[k].handle.is_finished() {
+                let p = pending.swap_remove(k);
+                in_flight.remove(&p.i);
+                let _ = p.handle.join();
+            } else {
+                k += 1;
+            }
+        }
+
+        if refresh.swap(false, Ordering::Relaxed) {
+            let fresh_proxy = proxy::scan_local(names, proxy_settings);
+            let fresh_magpie = magpie::scan_local(names, magpie_settings);
+            let gateways = magpie::check_local_gateways(proxy_settings, magpie_settings);
+            let _ = tx.send(Msg::LocalGateways(Box::new(gateways)));
+            for i in 0..n {
+                if let Some(fresh) = fresh_proxy.get(i) {
+                    if prev_proxy[i].as_ref() != Some(fresh) {
+                        prev_proxy[i] = Some(fresh.clone());
+                        let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx.send(Msg::ProxyLocal(i, seq, Box::new(fresh.clone())));
+                    }
+                }
+                if let Some(fresh) = fresh_magpie.get(i) {
+                    if prev_magpie[i].as_ref() != Some(fresh) {
+                        prev_magpie[i] = Some(fresh.clone());
+                        let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx.send(Msg::MagpieLocal(i, seq, Box::new(fresh.clone())));
+                    }
+                }
+            }
+            current_proxy = fresh_proxy;
+            current_magpie = fresh_magpie;
+            for i in 0..n {
+                if host_needs_probe(current_proxy.get(i), current_magpie.get(i)) && queued.insert(i)
+                {
+                    queue.push_back(i);
+                }
+            }
+        }
+
+        while pending.len() < MAX_CONCURRENT_PROBES {
+            let Some(i) = queue.pop_front() else {
+                break;
+            };
+            queued.remove(&i);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if in_flight.contains(&i) {
+                // A manual recheck arrived while this host's previous probe is
+                // still in flight. Keep it queued and run it once that probe
+                // finishes instead of silently dropping the request.
+                queued.insert(i);
+                queue.push_back(i);
+                if queue.iter().all(|j| in_flight.contains(j)) {
+                    break;
+                }
+                continue;
+            }
+            let proxy_token = current_proxy.get(i).and_then(|l| l.probe_token());
+            let magpie_token = current_magpie.get(i).and_then(|l| l.probe_token());
+            if proxy_token.is_none() && magpie_token.is_none() {
+                continue;
+            }
+            let proxy_port = current_proxy.get(i).and_then(|l| l.port());
+            let magpie_port = current_magpie
+                .get(i)
+                .and_then(|l| l.port())
+                .unwrap_or_else(|| magpie_settings.port_for(&names[i]));
+            let upstream_port = magpie_settings.upstream_port().unwrap_or(3425);
+            in_flight.insert(i);
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(token) = proxy_token {
+                let _ = tx.send(Msg::ProxyCheck(i, seq, token));
+            }
+            if let Some(token) = magpie_token {
+                let _ = tx.send(Msg::MagpieCheck(i, seq, token));
+            }
+            let tx2 = tx.clone();
+            let alias = names[i].clone();
+            let opts2 = opts.clone();
+            let remote_env = proxy_settings.remote_env.clone();
+            let handle = std::thread::spawn(move || {
+                let (proxy_probe, magpie_probe) = magpie::probe_net_remote(
+                    &alias,
+                    &opts2,
+                    &remote_env,
+                    proxy_port,
+                    magpie_port,
+                    upstream_port,
+                );
+                let at = chrono::Local::now().format("%H:%M:%S").to_string();
+                if let Some(token) = proxy_token {
+                    let _ = tx2.send(Msg::ProxyRemote(
+                        i,
+                        seq,
+                        token,
+                        Box::new(proxy_probe),
+                        at.clone(),
+                    ));
+                }
+                if let Some(token) = magpie_token {
+                    let _ = tx2.send(Msg::MagpieRemote(i, seq, token, Box::new(magpie_probe), at));
+                }
+            });
+            pending.push(Pending { i, handle });
         }
 
         let mut left = 100u64;
@@ -1099,7 +4811,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         .map(|w| w as usize)
         .unwrap_or(area.width as usize);
     app.width = width;
-    let show_legend = matches!(app.cfg.view, View::All | View::Gpu | View::Free) && width >= 80;
+    let show_legend = matches!(
+        app.cfg.view,
+        View::All | View::Gpu | View::Free | View::Net | View::Agent
+    ) && width >= 80;
     let [title_area, body_area, foot_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -1113,16 +4828,60 @@ fn draw(f: &mut Frame, app: &mut App) {
     };
     f.render_widget(Paragraph::new(tui_line(&title)), title_area);
 
-    let body = render::build(
-        app.cfg.view,
-        &app.hosts,
-        &app.cfg,
-        app.roles,
-        width,
-        app.sort_free,
-        &app.stable,
-        app.total_mib,
-    );
+    let (mut body, net_span) = if let Some(ws) = app.workspace.clone() {
+        workspace_lines(app, &ws)
+    } else if app.cfg.view == View::Net {
+        app.clamp_net_selection();
+        let view = render::build_net_view(&app.hosts, &app.cfg, width, Some(app.net_selected));
+        (view.lines, view.selected)
+    } else if app.cfg.view == View::Agent {
+        let n = app.visible_host_indices().len();
+        if n > 0 && app.agent_selected >= n {
+            app.agent_selected = n - 1;
+        }
+        let sel = if n == 0 {
+            None
+        } else {
+            Some(app.agent_selected)
+        };
+        let view = agent_ui::build_agent_view(&app.hosts, &app.cfg, width, sel);
+        (view.lines, view.selected)
+    } else {
+        (
+            render::build(
+                app.cfg.view,
+                &app.hosts,
+                &app.cfg,
+                app.roles,
+                width,
+                app.sort_free,
+                &app.stable,
+                app.total_mib,
+            ),
+            None,
+        )
+    };
+    if app.workspace.is_none() && matches!(app.cfg.view, View::All | View::Gpu) {
+        if let Some(alias) = app.selected_host_alias() {
+            if let Some(pos) = body
+                .iter()
+                .position(|l| l.host_marker.as_deref() == Some(alias.as_str()))
+            {
+                body[pos].highlight = true;
+                if let Some(first) = body[pos].segs.first_mut() {
+                    if first.text == "▌ " {
+                        first.text = "▸ ".into();
+                    } else if first.text == "offline " {
+                        first.text = "▸ offline ".into();
+                    }
+                }
+                if app.host_scroll {
+                    app.scroll = pos.min(u16::MAX as usize) as u16;
+                    app.host_scroll = false;
+                }
+            }
+        }
+    }
     let lines: Vec<Line> = body
         .iter()
         .map(|l| {
@@ -1145,6 +4904,17 @@ fn draw(f: &mut Frame, app: &mut App) {
         })
         .collect();
     let max_scroll = (lines.len() as u16).saturating_sub(body_area.height);
+    if let Some((start, end)) = net_span {
+        let height = body_area.height as usize;
+        if height > 0 {
+            let top = app.scroll as usize;
+            if start < top {
+                app.scroll = start.min(u16::MAX as usize) as u16;
+            } else if end > top + height {
+                app.scroll = end.saturating_sub(height).min(u16::MAX as usize) as u16;
+            }
+        }
+    }
     if app.scroll > max_scroll {
         app.scroll = max_scroll;
     }
@@ -1153,14 +4923,1382 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     let mut foot = vec![tui_line(&footer(app))];
     if show_legend {
-        foot.push(tui_line(&render::color_legend()));
+        let legend = match app.cfg.view {
+            View::Net => render::proxy_legend(),
+            View::Agent => agent_ui::agent_legend_for(width),
+            _ => render::color_legend(),
+        };
+        foot.push(tui_line(&legend));
     }
-    f.render_widget(Paragraph::new(foot), foot_area);
+    let foot_style = app
+        .footer_bg
+        .map(|bg| Style::default().bg(bg))
+        .unwrap_or_default();
+    f.render_widget(Paragraph::new(foot).style(foot_style), foot_area);
+
+    if let Some(confirm) = &app.net_confirm {
+        draw_confirm(f, area, confirm);
+    }
+    if let Some(busy) = &app.net_busy {
+        draw_busy(f, area, busy);
+    }
+    if let Some(confirm) = &app.agent_confirm {
+        draw_agent_confirm(f, area, confirm, app);
+    }
+    if let Some(picker) = &app.agent_model_picker {
+        draw_agent_model_picker(f, area, picker, app);
+    }
+    if let Some(menu) = &app.agent_key_menu {
+        draw_agent_key_menu(f, area, menu, app);
+    }
+    if let Some(c) = &app.agent_tui_confirm {
+        draw_agent_tui_confirm(f, area, c);
+    }
+    if let Some(c) = &app.agent_update_confirm {
+        draw_agent_update_confirm(f, area, c, app);
+    }
+    if let Some(panel) = &app.harness_proxy_panel {
+        draw_harness_proxy_panel(f, area, panel, app);
+    }
+    if let Some(c) = &app.harness_proxy_confirm {
+        draw_harness_proxy_confirm(f, area, c);
+    }
+    if let Some(report) = &app.agent_report {
+        draw_agent_report(f, area, report);
+    }
+    if let Some(busy) = &app.agent_busy {
+        draw_agent_busy(f, area, busy);
+    }
+}
+
+fn workspace_loading_line(probing: bool) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(render::Seg::new("  resources  ", Tone::Dim));
+    l.push(render::Seg::new(
+        if probing {
+            "probing host resources…"
+        } else {
+            "no resource sample yet · press r"
+        },
+        Tone::Dim,
+    ));
+    l
+}
+
+fn workspace_resource_lines(app: &App, host: &Host, idx: usize) -> Vec<StyledLine> {
+    if host.online {
+        return Vec::new();
+    }
+    if host.tried {
+        return vec![render::workspace_offline_line(host, app.width)];
+    }
+    let inflight = app
+        .workspace_probe_inflight
+        .get(idx)
+        .copied()
+        .unwrap_or(false);
+    vec![workspace_loading_line(inflight || app.workspace_probe_due)]
+}
+
+fn workspace_lines(app: &App, ws: &AgentWorkspace) -> (Vec<StyledLine>, Option<(usize, usize)>) {
+    let Some(host) = app.hosts.get(ws.idx) else {
+        return (Vec::new(), None);
+    };
+    let (mut lines, span) = match ws.tab {
+        WorkspaceTab::Overview => {
+            let mut lines = vec![
+                agent_ui::workspace_header(host, ws.tab, app.width),
+                StyledLine::new(),
+            ];
+            let mut local = agent_ui::local_gateways_line(&app.cfg);
+            agent_ui::clip_lines(std::slice::from_mut(&mut local), app.width);
+            lines.push(local);
+            lines.push(StyledLine::new());
+            if host.online {
+                lines.extend(render::workspace_overview_lines(
+                    host,
+                    &app.cfg,
+                    app.roles,
+                    app.width,
+                    app.total_mib,
+                ));
+            } else {
+                lines.extend(workspace_resource_lines(app, host, ws.idx));
+            }
+            lines.extend(agent_ui::build_workspace_overview_agent(
+                host, &app.cfg, app.width,
+            ));
+            lines.push(StyledLine::new());
+            let mut hint = StyledLine::new();
+            hint.push(render::Seg::new(
+                "  g gpu · d data · n net · a agent · Tab/←→ or 1-5 switch · r refresh · Esc back",
+                Tone::Dim,
+            ));
+            lines.push(hint);
+            (lines, None)
+        }
+        WorkspaceTab::Gpu => {
+            let mut lines = vec![
+                agent_ui::workspace_header(host, ws.tab, app.width),
+                StyledLine::new(),
+            ];
+            if host.online {
+                lines.push(render::workspace_gpu_summary_line(
+                    host,
+                    &app.cfg,
+                    app.total_mib,
+                ));
+                if !host.gpus.is_empty() || (app.cfg.procs && !host.procs.is_empty()) {
+                    lines.push(StyledLine::new());
+                    lines.extend(render::build_workspace_gpu(
+                        host,
+                        &app.cfg,
+                        app.width,
+                        app.sort_free,
+                        &app.stable,
+                    ));
+                }
+            } else {
+                lines.extend(workspace_resource_lines(app, host, ws.idx));
+            }
+            (lines, None)
+        }
+        WorkspaceTab::Data => {
+            let mut lines = vec![
+                agent_ui::workspace_header(host, ws.tab, app.width),
+                StyledLine::new(),
+            ];
+            if host.online {
+                lines.extend(render::build_workspace_data(host, app.roles, app.width));
+            } else {
+                lines.extend(workspace_resource_lines(app, host, ws.idx));
+            }
+            (lines, None)
+        }
+        WorkspaceTab::Net => {
+            let mut lines = vec![
+                agent_ui::workspace_header(host, ws.tab, app.width),
+                StyledLine::new(),
+            ];
+            let view = render::build_workspace_net(
+                host,
+                &app.cfg,
+                app.width,
+                Some(ws.selected_channel.min(NetChannel::ALL.len() - 1)),
+            );
+            let offset = lines.len();
+            lines.extend(view.lines);
+            (lines, view.selected.map(|(s, e)| (s + offset, e + offset)))
+        }
+        WorkspaceTab::Agent => {
+            let key_label = app.agent_key.as_ref().map(|k| k.label.clone());
+            agent_ui::build_workspace_agent(
+                host,
+                &app.cfg,
+                app.width,
+                ws.tab,
+                ws.selected_agent,
+                &app.agent_checked,
+                &app.agent_models,
+                key_label.as_deref(),
+            )
+        }
+    };
+    agent_ui::clip_lines(&mut lines, app.width);
+    (lines, span)
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn draw_confirm(f: &mut Frame, area: Rect, confirm: &NetConfirm) {
+    let plan = &confirm.plan;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("current  ", style(Tone::Dim)),
+        Span::styled(plan.current.clone(), style(Tone::Bold)),
+    ]));
+    if let Some(port) = plan.port {
+        let mut spans = vec![
+            Span::styled("port     ", style(Tone::Dim)),
+            Span::styled(format!(":{port}"), style(Tone::Bold)),
+        ];
+        if let Some(note) = &plan.port_note {
+            spans.push(Span::styled(format!("  ·  {note}"), style(Tone::Dim)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("steps", style(Tone::Dim))));
+    for (i, step) in plan.steps.iter().enumerate() {
+        lines.push(Line::from(Span::styled(
+            format!("  {}. {step}", i + 1),
+            style(Tone::Plain),
+        )));
+    }
+    if let Some(warning) = &plan.warning {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            format!("! {warning}"),
+            style(Tone::Yellow),
+        )));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Enter confirm  ·  Esc cancel",
+        style(Tone::Accent),
+    )));
+
+    let modal_w = area
+        .width
+        .saturating_sub(4)
+        .clamp(24, 84)
+        .min(area.width.max(1));
+    let inner_w = modal_w.saturating_sub(2).max(1) as usize;
+    let wrapped: usize = lines
+        .iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            text.width().max(1).div_ceil(inner_w)
+        })
+        .sum();
+    let modal_h = (wrapped as u16 + 2).min(area.height.max(1));
+    let rect = centered_rect(area, modal_w, modal_h);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style(Tone::Accent))
+        .title(Span::styled(
+            format!(
+                " {} · {} · {} ",
+                confirm.channel.label(),
+                plan.title,
+                confirm.alias
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let para = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(block);
+    f.render_widget(para, rect);
+}
+
+fn draw_busy(f: &mut Frame, area: Rect, busy: &NetBusy) {
+    let frames = ['|', '/', '-', '\\'];
+    let frame = frames[((busy.started.elapsed().as_millis() / 120) as usize) % frames.len()];
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{} · ", busy.channel.label()), style(Tone::Dim)),
+            Span::styled(busy.action.verb(), style(Tone::Bold)),
+            Span::styled(format!("  {}", busy.alias), style(Tone::Bold)),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            "running in background · applying changes and verifying",
+            style(Tone::Dim),
+        )),
+        Line::from(Span::styled(
+            format!("{frame} waiting for the real end-to-end check"),
+            style(Tone::Accent),
+        )),
+        Line::from(Span::styled(
+            "keys are locked until this finishes",
+            style(Tone::Dim),
+        )),
+    ];
+    let modal_w = area
+        .width
+        .saturating_sub(4)
+        .clamp(24, 68)
+        .min(area.width.max(1));
+    let modal_h = 7.min(area.height.max(1));
+    let rect = centered_rect(area, modal_w, modal_h);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style(Tone::Accent))
+        .title(Span::styled(
+            format!(" {} operation ", busy.channel.label()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_lines_modal(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>>) {
+    let modal_w = area
+        .width
+        .saturating_sub(4)
+        .clamp(24, 96)
+        .min(area.width.max(1));
+    let inner_w = modal_w.saturating_sub(2).max(1) as usize;
+    let wrapped: usize = lines
+        .iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            text.width().max(1).div_ceil(inner_w)
+        })
+        .sum();
+    let modal_h = (wrapped as u16 + 2).min(area.height.max(1));
+    let rect = centered_rect(area, modal_w, modal_h);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style(Tone::Accent))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let para = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(block);
+    f.render_widget(para, rect);
+}
+
+fn modal_line(segs: Vec<(&str, Tone)>) -> Line<'static> {
+    Line::from(
+        segs.into_iter()
+            .map(|(t, tone)| Span::styled(t.to_string(), style(tone)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn draw_agent_confirm(f: &mut Frame, area: Rect, confirm: &AgentConfirm, app: &App) {
+    let Some(host) = app.hosts.get(confirm.idx) else {
+        return;
+    };
+    let alias = host.label();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::default());
+    match &app.agent_key {
+        Some(k) => {
+            lines.push(modal_line(vec![
+                ("key      ", Tone::Dim),
+                (&k.label, Tone::Accent),
+            ]));
+        }
+        None => {
+            lines.push(modal_line(vec![
+                ("key      ", Tone::Dim),
+                ("keep the existing remote gateway key", Tone::Plain),
+            ]));
+        }
+    }
+    let proxy = agent_ui::usable_proxy_port(host, &app.cfg);
+    let route = match proxy {
+        Some(p) => format!("proxy-first via 127.0.0.1:{p} on the remote, direct fallback"),
+        None => {
+            "no proxy confirmed yet (rechecked before start; direct if unavailable)".to_string()
+        }
+    };
+    lines.push(modal_line(vec![
+        ("network  ", Tone::Dim),
+        (&route, Tone::Plain),
+    ]));
+    let tunnel_port = host
+        .magpie
+        .as_ref()
+        .map(|m| m.tunnel_port(&app.cfg.local.magpie, &alias))
+        .unwrap_or_else(|| app.cfg.local.magpie.port_for(&alias));
+    let tunnel_reachable = host
+        .magpie
+        .as_ref()
+        .and_then(|m| m.remote.last.as_ref())
+        .is_some_and(|p| p.tunnel_reachable());
+    let tunnel_label = format!("{}.{}", app.cfg.local.magpie.label, alias);
+    let tunnel = if tunnel_reachable {
+        format!("already reachable on 127.0.0.1:{tunnel_port}; no tunnel LaunchAgent/file changes")
+    } else {
+        match host.magpie.as_ref().map(|m| m.local.status) {
+            Some(proxy::LocalStatus::Running) => format!(
+                "repair/restart local LaunchAgent {tunnel_label} for 127.0.0.1:{tunnel_port} (wrapper/plist may be rewritten; remote Magpie untouched)"
+            ),
+            _ => format!(
+                "install/start local LaunchAgent {tunnel_label} for 127.0.0.1:{tunnel_port} (wrapper/plist under ~/.local; remote Magpie untouched)"
+            ),
+        }
+    };
+    lines.push(modal_line(vec![
+        ("tunnel   ", Tone::Dim),
+        (&tunnel, Tone::Plain),
+    ]));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("checked agents", style(Tone::Dim))));
+    let mut any = false;
+    let default_model = host
+        .agent
+        .as_ref()
+        .and_then(|s| s.last.as_ref())
+        .and_then(|p| p.default_model());
+    let rows = host
+        .agent
+        .as_ref()
+        .and_then(|s| s.last.as_ref())
+        .map(|p| p.rows_or_core())
+        .unwrap_or_else(agent::core_agent_rows);
+    for row in &rows {
+        if !app.agent_checked.contains(&row.id) {
+            continue;
+        }
+        any = true;
+        let id = row.id.as_str();
+        let name = agent_ui::row_display_name(row);
+        let model = match app.agent_models.get(id) {
+            Some(m) => m.clone(),
+            None => match &default_model {
+                Some(d) => format!("default → {d}"),
+                None => "default (from provider after refresh)".into(),
+            },
+        };
+        let action = if row.installed {
+            format!("wire {model}")
+        } else if id == "agy" || !agent::is_core_agent(id) {
+            "manual install only (reported as failed, nothing installed)".into()
+        } else {
+            format!("install, then wire {model}")
+        };
+        lines.push(modal_line(vec![
+            ("  [x] ", Tone::Accent),
+            (name, Tone::Bold),
+            (&format!("  {action}"), Tone::Plain),
+        ]));
+    }
+    if !any {
+        lines.push(modal_line(vec![(
+            "  none — converge Magpie, daemon and provider mac only; harness routes stay untouched",
+            Tone::Plain,
+        )]));
+    } else {
+        lines.push(modal_line(vec![(
+            "  unchecked harnesses keep their current native or Magpie route",
+            Tone::Dim,
+        )]));
+    }
+    let proxy_eligible: Vec<String> = rows
+        .iter()
+        .filter(|r| {
+            app.agent_checked.contains(&r.id)
+                && !r.installed
+                && harness_proxy::supports_install_proxy(&r.id)
+        })
+        .map(|r| harness_proxy::display_name(&r.id).to_string())
+        .collect();
+    if !proxy_eligible.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "harness proxy for newly installed agents",
+            style(Tone::Dim),
+        )));
+        lines.push(modal_line(vec![
+            (
+                if confirm.install_proxy {
+                    "  [x] "
+                } else {
+                    "  [ ] "
+                },
+                if confirm.install_proxy {
+                    Tone::Accent
+                } else {
+                    Tone::Dim
+                },
+            ),
+            ("also configure harness proxy after install: ", Tone::Plain),
+            (&proxy_eligible.join(", "), Tone::Bold),
+            ("   p toggle", Tone::Dim),
+        ]));
+        lines.push(modal_line(vec![(
+            "      writes only managed harness proxy config after the agents are installed; no tunnel health check; port from remote proxy.env or local tunnel; backups kept",
+            Tone::Dim,
+        )]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("steps", style(Tone::Dim))));
+    let steps = [
+        "ensure the Magpie tunnel only if it is not already reachable (see tunnel detail above)",
+        "if Magpie is missing: download and execute the vendor's official https installer (TLS 1.2+); not reviewed/pinned by remote-state",
+        "install/refresh the user daemon with deliberate PATH and proxy env if needed",
+        "add or point remote provider mac at the tunnel port, set key via stdin if needed, refresh models",
+        "install/wire only checked harnesses; missing CLIs run the vendor installer/package manager, unchecked rows stay untouched",
+        "re-probe and report every step; partial failures are listed and completed steps are not rolled back",
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        lines.push(modal_line(vec![(
+            &format!("  {}. {step}", i + 1),
+            Tone::Plain,
+        )]));
+    }
+    if !proxy_eligible.is_empty() && confirm.install_proxy {
+        lines.push(modal_line(vec![(
+            "  7. after successful install, write managed harness proxy config for the newly installed agents (no tunnel health check; backups kept)",
+            Tone::Plain,
+        )]));
+    }
+    lines.push(Line::default());
+    lines.push(modal_line(vec![(
+        "network downloads use https only with TLS 1.2+; Apply is not transactional and retry is idempotent",
+        Tone::Dim,
+    )]));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        if proxy_eligible.is_empty() {
+            "Enter apply  ·  Esc cancel"
+        } else {
+            "Enter apply  ·  p toggle proxy prompt  ·  Esc cancel"
+        },
+        style(Tone::Accent),
+    )));
+    draw_lines_modal(f, area, format!("apply · {alias}"), lines);
+}
+
+fn harness_state_visual(state: &harness_proxy::ProxyRowState) -> (&'static str, Tone, String) {
+    use harness_proxy::ProxyRowState as S;
+    match state {
+        S::Configured => ("✓", Tone::Green, "configured".into()),
+        S::NotConfigured => ("–", Tone::Dim, "not configured".into()),
+        S::Differs(d) => ("~", Tone::Yellow, format!("differs: {d}")),
+        S::Custom(d) => ("~", Tone::Yellow, format!("custom: {d}")),
+        S::Warning(w) => ("!", Tone::Yellow, format!("warning: {w}")),
+        S::Conflict(c) => ("✗", Tone::Red, format!("conflict: {c}")),
+    }
+}
+
+fn draw_harness_proxy_panel(f: &mut Frame, area: Rect, panel: &HarnessProxyPanel, app: &App) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let local_hint = app.hosts.get(panel.idx).and_then(harness_local_port);
+    let env_rel = harness_proxy::safe_env_rel(&app.cfg.local.proxy.remote_env);
+    let env_label = format!("~/{env_rel}");
+    let failed = panel.probe.as_ref().is_some_and(|p| p.ssh_error.is_some());
+    match &panel.probe {
+        None if panel.loading => {
+            lines.push(modal_line(vec![
+                ("checking  ", Tone::Dim),
+                ("reading remote proxy config (read-only)…", Tone::Accent),
+            ]));
+        }
+        None => {
+            lines.push(modal_line(vec![(
+                "no proxy probe result yet · press r to recheck",
+                Tone::Yellow,
+            )]));
+        }
+        Some(p) if p.ssh_error.is_some() => {
+            lines.push(modal_line(vec![
+                ("ssh error ", Tone::Dim),
+                (p.ssh_error.as_deref().unwrap_or("unknown error"), Tone::Red),
+            ]));
+            lines.push(modal_line(vec![(
+                "remote proxy state is unknown; fix SSH and press r to recheck",
+                Tone::Yellow,
+            )]));
+        }
+        Some(p) => {
+            let port = p.target_port(local_hint);
+            let source = if p.proxy_env_port.is_some() {
+                format!("remote {env_label}")
+            } else if local_hint.is_some() {
+                "local tunnel LaunchAgent fallback".to_string()
+            } else {
+                "none".to_string()
+            };
+            match port {
+                Some(port) => lines.push(modal_line(vec![
+                    ("target   ", Tone::Dim),
+                    (&format!("http://127.0.0.1:{port}"), Tone::Bold),
+                    (&format!("  ({source})"), Tone::Dim),
+                ])),
+                None => lines.push(modal_line(vec![
+                    ("target   ", Tone::Dim),
+                    ("none", Tone::Yellow),
+                    (
+                        &format!(
+                            " — no port in {env_label} or local tunnel; set/update will fail, removal still works"
+                        ),
+                        Tone::Dim,
+                    ),
+                ])),
+            }
+            lines.push(modal_line(vec![
+                ("check    ", Tone::Dim),
+                (
+                    "read-only probe; tunnel reachability is not a precondition",
+                    Tone::Dim,
+                ),
+            ]));
+            lines.push(Line::default());
+            for (i, id) in harness_proxy::IDS.iter().enumerate() {
+                let selected = i == panel.selected.min(harness_proxy::IDS.len() - 1);
+                let state = harness_proxy::row_state(id, p, port, local_hint);
+                let (glyph, tone, status) = harness_state_visual(&state);
+                let name = harness_proxy::display_name(id);
+                let kind = harness_proxy::kind_label(id);
+                let target = harness_proxy::target_label(id, p.codex_home_custom);
+                let set_on = panel.set.contains(*id);
+                let rm_on = panel.remove.contains(*id);
+                let marker = if selected { "▸ " } else { "  " };
+                lines.push(modal_line(vec![
+                    (marker, Tone::Accent),
+                    (glyph, tone),
+                    (" ", Tone::Plain),
+                    (
+                        &format!("{:<12}", name),
+                        if selected { Tone::Bold } else { Tone::Plain },
+                    ),
+                    ("  ", Tone::Faint),
+                    (&format!("{:<8}", kind), Tone::Dim),
+                    ("  ", Tone::Faint),
+                    (&format!("{:<27}", target), Tone::Plain),
+                    ("  ", Tone::Faint),
+                    (
+                        if set_on { "[x] set" } else { "[ ] set" },
+                        if set_on { Tone::Accent } else { Tone::Dim },
+                    ),
+                    ("  ", Tone::Faint),
+                    (
+                        if rm_on { "[x] remove" } else { "[ ] remove" },
+                        if rm_on { Tone::Accent } else { Tone::Dim },
+                    ),
+                ]));
+                lines.push(modal_line(vec![
+                    ("        ", Tone::Dim),
+                    (glyph, tone),
+                    (" ", tone),
+                    (&status, tone),
+                ]));
+                if let Some(note) = harness_proxy::row_note(id, p) {
+                    lines.push(modal_line(vec![
+                        ("        ", Tone::Dim),
+                        ("note: ", Tone::Dim),
+                        (&note, Tone::Dim),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(modal_line(vec![(
+                "set/update writes only managed harness proxy config; x reverts only managed entries; backups stay on the remote",
+                Tone::Dim,
+            )]));
+        }
+    }
+    lines.push(Line::default());
+    let footer = if panel.loading {
+        "Esc close"
+    } else if failed {
+        "r recheck · Esc close"
+    } else {
+        "↑↓ row · Space set/update · x remove · r recheck · Enter review · Esc close"
+    };
+    lines.push(Line::from(Span::styled(footer, style(Tone::Accent))));
+    draw_lines_modal(f, area, format!("harness proxy · {}", panel.alias), lines);
+}
+
+fn first_claude_proxy(probe: &harness_proxy::HarnessProxyProbe) -> Option<&str> {
+    ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+        .iter()
+        .find_map(|k| probe.claude_env.get(*k).map(String::as_str))
+}
+
+fn draw_harness_proxy_confirm(f: &mut Frame, area: Rect, c: &HarnessProxyConfirm) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(modal_line(vec![
+        ("host     ", Tone::Dim),
+        (&c.alias, Tone::Bold),
+    ]));
+    match (c.port, c.set.is_empty()) {
+        (Some(port), false) => lines.push(modal_line(vec![
+            ("port     ", Tone::Dim),
+            (&format!("http://127.0.0.1:{port}"), Tone::Bold),
+            (&format!("  ({})", c.port_source), Tone::Dim),
+        ])),
+        (Some(port), true) => lines.push(modal_line(vec![
+            ("port     ", Tone::Dim),
+            (&format!("http://127.0.0.1:{port}"), Tone::Plain),
+            ("  (not needed for removal)", Tone::Dim),
+        ])),
+        (None, _) => lines.push(modal_line(vec![
+            ("port     ", Tone::Dim),
+            ("none needed for removal", Tone::Dim),
+        ])),
+    }
+    lines.push(modal_line(vec![
+        ("check    ", Tone::Dim),
+        (
+            "no tunnel health/reachability check before writing; only configured ports are used",
+            Tone::Dim,
+        ),
+    ]));
+    lines.push(Line::default());
+    let url = format!("http://127.0.0.1:{}", c.port.unwrap_or(0));
+    if !c.set.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "configure / update",
+            style(Tone::Dim),
+        )));
+        for id in &c.set {
+            match id.as_str() {
+                "codex" => {
+                    let target = harness_proxy::target_label("codex", c.probe.codex_home_custom);
+                    let old_http = c.probe.codex_http.as_deref().unwrap_or("(unset)");
+                    let old_https = c.probe.codex_https.as_deref().unwrap_or("(unset)");
+                    let old_no = c.probe.codex_no.as_deref().unwrap_or("(unset)");
+                    lines.push(modal_line(vec![
+                        ("  Codex · ", Tone::Bold),
+                        (&target, Tone::Plain),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("    HTTP_PROXY  ", Tone::Dim),
+                        (old_http, Tone::Plain),
+                        (" → ", Tone::Dim),
+                        (&url, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("    HTTPS_PROXY ", Tone::Dim),
+                        (old_https, Tone::Plain),
+                        (" → ", Tone::Dim),
+                        (&url, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("    NO_PROXY    ", Tone::Dim),
+                        (old_no, Tone::Plain),
+                        (" → ", Tone::Dim),
+                        (harness_proxy::NO_PROXY_CANON, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![(
+                        "    update first matching key line in place and drop duplicates; append marker block only for missing keys; mode 600",
+                        Tone::Dim,
+                    )]));
+                }
+                "agy" => {
+                    let env_label = format!("~/{}", c.proxy_env_rel);
+                    lines.push(modal_line(vec![
+                        ("  agy · ", Tone::Bold),
+                        ("~/.bashrc managed agy() wrapper block", Tone::Plain),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("    sources ", Tone::Dim),
+                        (&env_label, Tone::Plain),
+                        (
+                            " in a subshell, unsets all_proxy/ALL_PROXY, execs real agy via type -P; port follows proxy.env",
+                            Tone::Dim,
+                        ),
+                    ]));
+                    if let Some(conflict) = &c.probe.agy_conflict {
+                        lines.push(modal_line(vec![
+                            ("    ! ", Tone::Red),
+                            (
+                                &format!(
+                                    "conflict: {conflict} — script refuses until resolved in ~/.bashrc"
+                                ),
+                                Tone::Red,
+                            ),
+                        ]));
+                    }
+                    lines.push(modal_line(vec![(
+                        "    caveat: new/resourced interactive bash only; IDE/Orca/ssh command launchers bypass it; restart an active `agy server` manually",
+                        Tone::Dim,
+                    )]));
+                }
+                "claude" => {
+                    let old = first_claude_proxy(&c.probe).unwrap_or("(unset)");
+                    let old_no = c
+                        .probe
+                        .claude_env
+                        .get("NO_PROXY")
+                        .or_else(|| c.probe.claude_env.get("no_proxy"))
+                        .map(String::as_str)
+                        .unwrap_or("(unset)");
+                    lines.push(modal_line(vec![
+                        ("  Claude Code · ", Tone::Bold),
+                        ("~/.claude/settings.json env", Tone::Plain),
+                    ]));
+                    lines.push(modal_line(vec![
+                        (
+                            "    HTTP_PROXY / HTTPS_PROXY / http_proxy / https_proxy: ",
+                            Tone::Dim,
+                        ),
+                        (old, Tone::Plain),
+                        (" → ", Tone::Dim),
+                        (&url, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("    NO_PROXY / no_proxy: ", Tone::Dim),
+                        (old_no, Tone::Plain),
+                        (" → ", Tone::Dim),
+                        (harness_proxy::NO_PROXY_CANON, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![(
+                        "    merge env keys only; other settings/env keys preserved; invalid JSON left untouched; mode preserved",
+                        Tone::Dim,
+                    )]));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !c.remove.is_empty() {
+        if !c.set.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(
+            "remove / revert (managed entries only)",
+            style(Tone::Dim),
+        )));
+        for id in &c.remove {
+            match id.as_str() {
+                "codex" => {
+                    let target = harness_proxy::target_label("codex", c.probe.codex_home_custom);
+                    lines.push(modal_line(vec![
+                        ("  Codex · ", Tone::Bold),
+                        (&target, Tone::Plain),
+                        (": drop the managed marker block and canonical loopback HTTP proxy / NO_PROXY lines; custom values untouched", Tone::Plain),
+                    ]));
+                }
+                "agy" => {
+                    lines.push(modal_line(vec![
+                        ("  agy · ", Tone::Bold),
+                        ("~/.bashrc", Tone::Plain),
+                        (
+                            ": remove the managed agy() wrapper block only; rest of file untouched",
+                            Tone::Plain,
+                        ),
+                    ]));
+                }
+                "claude" => {
+                    lines.push(modal_line(vec![
+                        ("  Claude Code · ", Tone::Bold),
+                        ("~/.claude/settings.json", Tone::Plain),
+                        (": remove canonical managed proxy keys from env only; custom values and other fields untouched", Tone::Plain),
+                    ]));
+                }
+                _ => {}
+            }
+        }
+    }
+    let touches_codex = c.set.iter().chain(c.remove.iter()).any(|id| id == "codex");
+    if touches_codex {
+        lines.push(Line::default());
+        if c.restart_codex_daemon {
+            lines.push(modal_line(vec![
+                ("daemon   ", Tone::Dim),
+                (
+                    "Codex app-server active: run `codex app-server daemon restart` after the change (interrupts running turns)",
+                    Tone::Yellow,
+                ),
+            ]));
+        } else {
+            lines.push(modal_line(vec![
+                ("daemon   ", Tone::Dim),
+                (
+                    "no active Codex app-server daemon detected: nothing restarted",
+                    Tone::Plain,
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(modal_line(vec![
+        ("backup   ", Tone::Dim),
+        (
+            "each modified file gets <file>.bak-rs-<timestamp> (mode 600); other lines/settings preserved; no sudo",
+            Tone::Dim,
+        ),
+    ]));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Enter apply · Esc back",
+        style(Tone::Accent),
+    )));
+    draw_lines_modal(f, area, format!("harness proxy · {}", c.alias), lines);
+}
+
+fn draw_agent_model_picker(f: &mut Frame, area: Rect, picker: &AgentModelPicker, app: &App) {
+    let options = app.model_options(&picker.agent_id);
+    let default_model = app.probe_for_workspace().and_then(|p| p.default_model());
+    let current = app
+        .probe_for_workspace()
+        .and_then(|p| p.agent(&picker.agent_id).cloned())
+        .and_then(|r| r.model);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(modal_line(vec![
+        ("current (read-only)  ", Tone::Dim),
+        (current.as_deref().unwrap_or("—"), Tone::Plain),
+    ]));
+    lines.push(modal_line(vec![(
+        "Choose the model Apply will wire for this agent.",
+        Tone::Dim,
+    )]));
+    lines.push(Line::default());
+    for (i, opt) in options.iter().enumerate() {
+        let marker = if i == picker.selected { "▸ " } else { "  " };
+        let text = match opt {
+            None => match &default_model {
+                Some(d) => format!("default · first mac/... model ({d})"),
+                None => "default · first mac/... model once provider mac exists".into(),
+            },
+            Some(m) => m.clone(),
+        };
+        let tone = if i == picker.selected {
+            Tone::Accent
+        } else {
+            Tone::Plain
+        };
+        lines.push(modal_line(vec![(marker, Tone::Accent), (&text, tone)]));
+    }
+    if options.len() == 1 {
+        lines.push(Line::default());
+        lines.push(modal_line(vec![(
+            "No mac/... models are visible in the current probe.",
+            Tone::Yellow,
+        )]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "↑↓ choose  ·  Enter select  ·  Esc cancel",
+        style(Tone::Accent),
+    )));
+    draw_lines_modal(f, area, format!("model · {}", picker.agent_name), lines);
+}
+
+fn draw_agent_key_menu(f: &mut Frame, area: Rect, menu: &AgentKeyMenu, app: &App) {
+    let alias = app
+        .workspace_host()
+        .map(|(_, h)| h.label())
+        .unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match menu.stage {
+        KeyMenuStage::List => {
+            lines.push(Line::from(Span::styled(
+                "The remote provider needs a gateway key. Choose where it comes from:",
+                style(Tone::Dim),
+            )));
+            lines.push(Line::default());
+            let default_ok = agent_ops::valid_key_name(&alias);
+            let default_exists = default_ok && menu.keys.iter().any(|k| k.name == alias);
+            let labels = [
+                (
+                    if default_ok {
+                        format!("Create a new key named '{alias}' on this Mac (default)")
+                    } else {
+                        "Create a new key named after the host (needs a valid custom name)"
+                            .to_string()
+                    },
+                    if default_exists {
+                        format!("'{alias}' already exists on this Mac — choose the existing key below or use a custom name")
+                    } else {
+                        "runs magpie gateway-key add; the secret goes to the remote on stdin only"
+                            .to_string()
+                    },
+                ),
+                (
+                    "Create a new key with a custom name…".to_string(),
+                    "you type the name; the key is created on this Mac".to_string(),
+                ),
+            ];
+            for (i, (label, note)) in labels.iter().enumerate() {
+                let sel = menu.selected == i;
+                lines.push(modal_line(vec![
+                    (if sel { "▸ " } else { "  " }, Tone::Accent),
+                    (label, if sel { Tone::Accent } else { Tone::Plain }),
+                ]));
+                let (prefix, tone) = if i == 0 && default_exists {
+                    ("      ! ", Tone::Yellow)
+                } else {
+                    ("      ", Tone::Dim)
+                };
+                lines.push(modal_line(vec![(prefix, tone), (note, tone)]));
+            }
+            if let Some(info) = &menu.info {
+                lines.push(Line::default());
+                lines.push(modal_line(vec![("✓ ", Tone::Green), (info, Tone::Green)]));
+            }
+            if let Some(err) = &menu.error {
+                lines.push(Line::default());
+                lines.push(modal_line(vec![("! ", Tone::Red), (err, Tone::Red)]));
+            }
+            let section = menu.selected >= 2;
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                if section {
+                    "▾ Existing keys on this Mac (Enter paste secret · d remove)"
+                } else {
+                    "  Existing keys on this Mac"
+                },
+                style(if section { Tone::Bold } else { Tone::Dim }),
+            )));
+            if menu.loading {
+                lines.push(modal_line(vec![(
+                    "    loading local gateway keys…",
+                    Tone::Dim,
+                )]));
+            } else if menu.keys.is_empty() {
+                if let Some(err) = &menu.error {
+                    lines.push(modal_line(vec![("    ! ", Tone::Red), (err, Tone::Red)]));
+                } else {
+                    lines.push(modal_line(vec![(
+                        "    none listed (create a new key above)",
+                        Tone::Dim,
+                    )]));
+                }
+            } else {
+                for (j, key) in menu.keys.iter().enumerate() {
+                    let i = 2 + j;
+                    let sel = menu.selected == i;
+                    let label = format!(
+                        "{}  ·  id {}  ·  {}  ·  {}  ·  {}",
+                        key.name, key.id, key.state, key.masked, key.access
+                    );
+                    lines.push(modal_line(vec![
+                        (if sel { "  ▸ " } else { "    " }, Tone::Accent),
+                        (&label, if sel { Tone::Accent } else { Tone::Plain }),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "↑↓ choose  ·  Enter continue  ·  d/Delete remove existing  ·  Esc cancel",
+                style(Tone::Accent),
+            )));
+        }
+        KeyMenuStage::CustomName => {
+            lines.push(Line::from(Span::styled(
+                "Name for the new gateway key on this Mac:",
+                style(Tone::Dim),
+            )));
+            lines.push(Line::default());
+            lines.push(modal_line(vec![
+                ("  ", Tone::Plain),
+                (&format!("{}▏", menu.custom_input), Tone::Accent),
+            ]));
+            if let Some(err) = &menu.error {
+                lines.push(Line::default());
+                lines.push(modal_line(vec![("! ", Tone::Red), (err, Tone::Red)]));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Created with magpie gateway-key add; the secret is sent on stdin only.",
+                style(Tone::Dim),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Enter create  ·  Esc back",
+                style(Tone::Accent),
+            )));
+        }
+        KeyMenuStage::PasteSecret => {
+            lines.push(modal_line(vec![(
+                "Magpie's CLI cannot reveal an existing key's secret.",
+                Tone::Dim,
+            )]));
+            lines.push(modal_line(vec![(
+                "Paste it below; it is kept in memory only for Apply.",
+                Tone::Dim,
+            )]));
+            lines.push(Line::default());
+            lines.push(modal_line(vec![
+                ("  key     ", Tone::Dim),
+                (&menu.existing_label, Tone::Accent),
+            ]));
+            let masked = "•".repeat(menu.secret_input.chars().count().min(64));
+            lines.push(modal_line(vec![
+                ("  secret  ", Tone::Dim),
+                (&format!("{masked}▏"), Tone::Accent),
+            ]));
+            if let Some(err) = &menu.error {
+                lines.push(Line::default());
+                lines.push(modal_line(vec![("! ", Tone::Red), (err, Tone::Red)]));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Never stored, logged, shown or put in argv; sent to the remote over stdin for this Apply.",
+                style(Tone::Dim),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Enter use key  ·  Esc back",
+                style(Tone::Accent),
+            )));
+        }
+        KeyMenuStage::ConfirmRemove => {
+            if let Some(key) = &menu.remove_target {
+                if menu.removing {
+                    lines.push(Line::from(Span::styled(
+                        format!("removing local gateway key '{}' ({})…", key.name, key.id),
+                        style(Tone::Accent),
+                    )));
+                    lines.push(Line::default());
+                    lines.push(Line::from(Span::styled(
+                        "keys are locked until the local Magpie CLI returns",
+                        style(Tone::Dim),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("Remove local gateway key '{}'?", key.name),
+                        style(Tone::Bold),
+                    )));
+                    lines.push(Line::default());
+                    lines.push(modal_line(vec![
+                        ("  id     ", Tone::Dim),
+                        (&key.id, Tone::Accent),
+                    ]));
+                    lines.push(modal_line(vec![
+                        ("  state  ", Tone::Dim),
+                        (
+                            &format!("{} · {} · {}", key.state, key.masked, key.access),
+                            Tone::Plain,
+                        ),
+                    ]));
+                    lines.push(Line::default());
+                    lines.push(modal_line(vec![(
+                        "Runs `magpie gateway-key remove <id>` on this Mac. The local key stops authenticating; remote providers using it are not changed.",
+                        Tone::Yellow,
+                    )]));
+                    lines.push(modal_line(vec![(
+                        "Local only; no remote host is touched. This cannot be undone.",
+                        Tone::Dim,
+                    )]));
+                    lines.push(Line::default());
+                    lines.push(Line::from(Span::styled(
+                        "Enter remove  ·  Esc cancel",
+                        style(Tone::Accent),
+                    )));
+                }
+            }
+        }
+    }
+    draw_lines_modal(f, area, format!("gateway key · {alias}"), lines);
+}
+
+fn draw_agent_tui_confirm(f: &mut Frame, area: Rect, c: &AgentTuiConfirm) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(modal_line(vec![(
+        &format!("Run `magpie tui` on {} in this terminal?", c.alias),
+        Tone::Bold,
+    )]));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "The daemon is not active. On Linux, a TUI that serves the gateway may install or start Magpie's service when it exits, using the environment it was started with.",
+        style(Tone::Yellow),
+    )));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "remote-state restores its terminal while the TUI runs and re-probes afterwards. The TUI is a client of the existing tunnel; it does not change agents.",
+        style(Tone::Dim),
+    )));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Enter open Magpie TUI  ·  Esc cancel",
+        style(Tone::Accent),
+    )));
+    draw_lines_modal(f, area, format!("magpie tui · {}", c.alias), lines);
+}
+
+fn draw_agent_update_confirm(f: &mut Frame, area: Rect, c: &AgentUpdateConfirm, app: &App) {
+    let version = app
+        .hosts
+        .get(c.idx)
+        .and_then(|h| h.agent.as_ref())
+        .and_then(|s| s.last.as_ref())
+        .and_then(|p| p.version())
+        .unwrap_or("unknown");
+    let proxy = app
+        .hosts
+        .get(c.idx)
+        .and_then(|h| agent_ui::usable_proxy_port(h, &app.cfg));
+    let route = match proxy {
+        Some(p) => format!("proxy-first via 127.0.0.1:{p}, retrying directly if the proxy fails"),
+        None => {
+            "no proxy confirmed yet (rechecked before start; direct if unavailable)".to_string()
+        }
+    };
+    let lines = vec![
+        modal_line(vec![
+            ("current  ", Tone::Dim),
+            (&format!("magpie {version}"), Tone::Bold),
+        ]),
+        modal_line(vec![("network  ", Tone::Dim), (&route, Tone::Plain)]),
+        Line::default(),
+        Line::from(Span::styled(
+            "Runs `magpie update` on the remote. Magpie downloads the newest release, verifies it and restarts the running Magpie; in-flight requests are allowed to finish (up to 10 minutes).",
+            style(Tone::Plain),
+        )),
+        Line::default(),
+        Line::from(Span::styled(
+            "Enter update  ·  Esc cancel",
+            style(Tone::Accent),
+        )),
+    ];
+    draw_lines_modal(f, area, format!("update Magpie · {}", c.alias), lines);
+}
+
+fn draw_agent_report(f: &mut Frame, area: Rect, report: &AgentReport) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let failures = report.failures();
+    lines.push(Line::from(if failures == 0 {
+        Span::styled("all steps succeeded", style(Tone::Green))
+    } else {
+        Span::styled(format!("{failures} step(s) failed"), style(Tone::Red))
+    }));
+    lines.push(Line::default());
+    for step in &report.steps {
+        if step.ok {
+            lines.push(modal_line(vec![
+                ("  ✓ ", Tone::Green),
+                (&step.text, Tone::Plain),
+            ]));
+        } else {
+            lines.push(modal_line(vec![
+                ("  ✗ ", Tone::Red),
+                (&step.text, Tone::Red),
+            ]));
+        }
+    }
+    if failures > 0 && !report.manual.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "manual continuation ($KEY = gateway secret, passed on stdin)",
+            style(Tone::Yellow),
+        )));
+        for item in &report.manual {
+            lines.push(modal_line(vec![("  · ", Tone::Dim), (item, Tone::Plain)]));
+        }
+    }
+    if !report.notes.is_empty() {
+        lines.push(Line::default());
+        for note in &report.notes {
+            lines.push(modal_line(vec![
+                ("  ! ", Tone::Yellow),
+                (note, Tone::Yellow),
+            ]));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Enter / Esc close  ·  Ctrl-C leaves the TUI to finish manually in a shell",
+        style(Tone::Accent),
+    )));
+    draw_lines_modal(f, area, report.title.clone(), lines);
+}
+
+fn draw_agent_busy(f: &mut Frame, area: Rect, busy: &AgentBusy) {
+    let frames = ['|', '/', '-', '\\'];
+    let frame = frames[((busy.started.elapsed().as_millis() / 120) as usize) % frames.len()];
+    let mut lines = vec![
+        modal_line(vec![
+            (busy.kind.verb(), Tone::Bold),
+            (&format!("  {}", busy.alias), Tone::Bold),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            format!("{frame} {}", busy.progress),
+            style(Tone::Accent),
+        )),
+        Line::from(Span::styled(
+            "keys are locked · Ctrl-C stops the local SSH client and shows the report",
+            style(Tone::Dim),
+        )),
+        Line::from(Span::styled(
+            "secrets stay in the worker only",
+            style(Tone::Dim),
+        )),
+    ];
+    for h in busy.history.iter().rev().take(2).skip(1) {
+        lines.push(Line::from(Span::styled(
+            format!("  · {h}"),
+            style(Tone::Dim),
+        )));
+    }
+    let modal_w = area
+        .width
+        .saturating_sub(4)
+        .clamp(24, 74)
+        .min(area.width.max(1));
+    let modal_h = (lines.len() as u16 + 2).min(area.height.max(1));
+    let rect = centered_rect(area, modal_w, modal_h);
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(style(Tone::Accent))
+        .title(Span::styled(
+            format!(" {} · {} ", busy.kind.verb(), busy.alias),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn append_notice(l: &mut StyledLine, app: &App) {
+    if let Some((msg, tone, at, ttl)) = &app.notice {
+        if at.elapsed() < *ttl {
+            l.push(render::Seg::new(format!("  · {msg}"), *tone));
+        }
+    }
+}
+
+/// Key hints for a host workspace, independent of which view opened it.
+fn workspace_footer_text(tab: WorkspaceTab) -> (String, String) {
+    match tab {
+        WorkspaceTab::Overview => (
+            "g gpu · d data · n net · a agent · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
+            "g/d/n/a sections · Tab · r · Esc".into(),
+        ),
+        WorkspaceTab::Gpu => (
+            "s sort · +/- need · [ ] total · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
+            "s sort · +/- · r · Tab · Esc".into(),
+        ),
+        WorkspaceTab::Data => (
+            "↑↓ scroll · Tab/←→ or 1-5 switch · r refresh · Esc back".into(),
+            "↑↓ · r · Tab · Esc".into(),
+        ),
+        WorkspaceTab::Net => (
+            "↑↓ channel · i/Enter ensure · s stop · u uninstall · Tab/←→ · Esc back · q quit".into(),
+            "↑↓ · i ensure · s stop · u uninstall · Esc".into(),
+        ),
+        WorkspaceTab::Agent => (
+            "↑↓ agent · Space check · m model · a Apply · k gateway key · p harness proxy · t Magpie TUI · u update Magpie · Tab/←→ · Esc back · q quit".into(),
+            "↑↓ · Space · m · a Apply · p proxy · t TUI · Esc back".into(),
+        ),
+    }
 }
 
 fn footer(app: &App) -> StyledLine {
     let cfg = &app.cfg;
     let mut l = StyledLine::new();
+    if app.harness_proxy_confirm.is_some() {
+        l.push(render::Seg::new(
+            "Enter apply harness proxy changes · Esc back",
+            Tone::Dim,
+        ));
+        return l;
+    }
+    if app.harness_proxy_panel.is_some() {
+        l.push(render::Seg::new(
+            "↑↓ row · Space set/update · x remove · r recheck · Enter review · Esc close",
+            Tone::Dim,
+        ));
+        return l;
+    }
+    if let Some(ws) = app.workspace.as_ref() {
+        let (full, narrow) = workspace_footer_text(ws.tab);
+        let text = if full.as_str().width() > app.width {
+            narrow
+        } else {
+            full
+        };
+        l.push(render::Seg::new(text, Tone::Dim));
+        append_notice(&mut l, app);
+        return l;
+    }
     let order = if app.sort_free { "free" } else { "name" };
     let need = if app.need_mib <= 0 {
         "any".to_string()
@@ -1177,7 +6315,7 @@ fn footer(app: &App) -> StyledLine {
         View::All => {
             l.push(render::Seg::new(
                 format!(
-                    "every card · s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · ↑↓ · q quit"
+                    "↑↓ host · Enter workspace · s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · q quit"
                 ),
                 Tone::Dim,
             ));
@@ -1185,7 +6323,7 @@ fn footer(app: &App) -> StyledLine {
         View::Gpu => {
             l.push(render::Seg::new(
                 format!(
-                    "s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · ↑↓ scroll · q quit"
+                    "↑↓ host · Enter workspace · s sort: {order} · {card_need} · {total_need} · / filter · r refresh · ^C copy · q quit"
                 ),
                 Tone::Dim,
             ));
@@ -1196,16 +6334,15 @@ fn footer(app: &App) -> StyledLine {
                 Tone::Dim,
             ));
         }
-        View::Reserve => {
+        View::Net => {
             l.push(render::Seg::new(
-                "bookable vs reserved · suggested commands are printed, never run · / filter · r refresh · ^C copy · ↑↓ · q quit",
+                "↑↓ select · i/Enter ensure · s stop · u uninstall · r reread + recheck · / filter · ^C copy · q quit",
                 Tone::Dim,
             ));
         }
-        View::When => {
+        View::Agent => {
             l.push(render::Seg::new(
-                "earliest future window · --from/--step/--duration/--horizon · \
-                 commands printed, never run · / filter · q quit",
+                "↑↓ select host · Enter workspace · a agent · n net · / filter · r refresh · ^C copy · q quit",
                 Tone::Dim,
             ));
         }
@@ -1249,24 +6386,31 @@ fn footer(app: &App) -> StyledLine {
     let full_w: usize = l.segs.iter().map(render::Seg::width).sum();
     if full_w > app.width {
         l = StyledLine::new();
-        let text = if cfg.view == View::Data {
-            "/ filter · r refresh · ^C copy · q quit".to_string()
-        } else {
-            let long =
-                format!("need {need} +/- · {total_need} · / filter · r refresh · ^C · q quit");
-            if long.chars().count() <= app.width {
-                long
-            } else {
-                format!("need {need} · / · r · ^C · q quit")
+        let text = match cfg.view {
+            View::All | View::Gpu => {
+                let long = format!("↑↓ host · Enter workspace · need {need} · / · r · ^C · q quit");
+                if long.chars().count() <= app.width {
+                    long
+                } else {
+                    "↑↓ host · Enter · / · r · q quit".to_string()
+                }
+            }
+            View::Data => "/ filter · r refresh · ^C copy · q quit".to_string(),
+            View::Net => "↑↓ · i ensure · s stop · u uninstall · r · q quit".to_string(),
+            View::Agent => "↑↓ · Enter workspace · a/n section · r · q quit".to_string(),
+            View::Free => {
+                let long =
+                    format!("need {need} +/- · {total_need} · / filter · r refresh · ^C · q quit");
+                if long.chars().count() <= app.width {
+                    long
+                } else {
+                    format!("need {need} · / · r · ^C · q quit")
+                }
             }
         };
         l.push(render::Seg::new(text, Tone::Dim));
     }
-    if let Some((msg, tone, at)) = &app.notice {
-        if at.elapsed() < Duration::from_secs(3) {
-            l.push(render::Seg::new(format!("  · {msg}"), *tone));
-        }
-    }
+    append_notice(&mut l, app);
     l
 }
 
@@ -1297,6 +6441,24 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn press(app: &mut App, k: KeyEvent) -> bool {
+        let (tx, _rx) = mpsc::channel();
+        handle_key(app, k, &tx)
+    }
+
+    fn test_ssh_opts() -> SshOpts {
+        SshOpts {
+            ssh: "ssh".into(),
+            connect_timeout: 2,
+            probe_timeout: 2,
+            debug: false,
+            control_path: None,
+            gpu: false,
+            procs: false,
+            mem: false,
+        }
+    }
+
     #[test]
     fn selection_fill_is_a_luminance_step_on_dark_and_light_themes() {
         let dark = selection_fill_rgb((0, 0, 0), (255, 255, 255));
@@ -1308,6 +6470,195 @@ mod tests {
         let light_ratio = contrast_ratio(light, (255, 255, 255));
         assert!(light_ratio >= SELECTION_CONTRAST, "{light:?} {light_ratio}");
         assert!(light_ratio < 2.0, "fill should stay quiet: {light:?}");
+    }
+
+    #[test]
+    fn footer_fill_is_a_quieter_step_than_selection_on_dark_and_light_themes() {
+        let dark = ((0, 0, 0), (255, 255, 255));
+        let sel = selection_fill_rgb(dark.0, dark.1);
+        let foot = footer_fill_rgb(dark.0, dark.1);
+        let (sr, fr) = (contrast_ratio(dark.0, sel), contrast_ratio(dark.0, foot));
+        assert!(fr >= FOOTER_CONTRAST, "{foot:?} {fr}");
+        assert!(fr < 1.35, "footer band should stay quiet: {foot:?} {fr}");
+        assert!(fr < sr, "footer {fr} should be quieter than selection {sr}");
+        assert_ne!(foot, dark.0);
+
+        let light = ((255, 255, 255), (0, 0, 0));
+        let sel = selection_fill_rgb(light.0, light.1);
+        let foot = footer_fill_rgb(light.0, light.1);
+        let (sr, fr) = (contrast_ratio(light.0, sel), contrast_ratio(light.0, foot));
+        assert!(fr >= FOOTER_CONTRAST, "{foot:?} {fr}");
+        assert!(fr < 1.35, "footer band should stay quiet: {foot:?} {fr}");
+        assert!(fr < sr, "footer {fr} should be quieter than selection {sr}");
+        assert_ne!(foot, light.0);
+    }
+
+    #[test]
+    fn footer_background_covers_only_the_footer_rows() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("alpha", 50000)]);
+        app.cfg.view = View::All;
+        app.footer_bg = Some(Color::Rgb(24, 24, 24));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let (w, h) = (buf.area.width, buf.area.height);
+        // All view at 100 columns has a two-row footer: hint + legend.
+        for y in [h - 2, h - 1] {
+            for x in [0, 1, w / 2, w - 1] {
+                let cell = buf.cell((x, y)).unwrap();
+                assert_eq!(cell.bg, Color::Rgb(24, 24, 24), "x={x} y={y}");
+            }
+        }
+        // Title and body keep the terminal background.
+        for y in [0, 1] {
+            assert_eq!(buf.cell((0, y)).unwrap().bg, Color::Reset, "y={y}");
+        }
+    }
+
+    #[test]
+    fn host_workspace_opens_from_all_and_gpu_views_and_returns_to_the_list() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("alpha", 0), card_host("beta", 0)]);
+        app.cfg.view = View::All;
+        app.opts.ssh = "/bin/false".into();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 36)).unwrap();
+
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.host_selected, 1);
+        press(&mut app, key(KeyCode::Enter));
+        let ws = app.workspace.as_ref().expect("workspace open from all");
+        assert_eq!((ws.idx, ws.tab), (1, WorkspaceTab::Overview));
+        assert!(app.workspace_probe_due);
+        assert!(app.workspace_agent_due);
+        assert_eq!(app.workspace_skip.load(Ordering::Relaxed), 1);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let overview = buffer_text(terminal.backend().buffer());
+        assert!(overview.contains("▌ beta  [overview]"), "{overview}");
+        // Workspace hints replace the host-list hints in every view.
+        assert!(
+            overview.contains("g gpu · d data · n net · a agent · Tab/←→"),
+            "{overview}"
+        );
+        assert!(!overview.contains("Enter workspace"), "{overview}");
+
+        // Workspace content is copied, not the hidden host list.
+        let (copy, _) = app.panel_text();
+        assert!(copy.contains("[overview]"), "{copy}");
+        assert!(copy.contains("▌ beta"), "{copy}");
+
+        // Gpu shortcuts work without leaking to the underlying all view.
+        press(&mut app, key(KeyCode::Char('g')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Gpu);
+        let before = app.sort_free;
+        press(&mut app, key(KeyCode::Char('s')));
+        assert_ne!(app.sort_free, before);
+        // An unhandled shortcut like `+` on Overview must not change the
+        // list's need while the workspace is open.
+        press(&mut app, key(KeyCode::Char('1')));
+        let need = app.need_mib;
+        press(&mut app, key(KeyCode::Char('+')));
+        assert_eq!(app.need_mib, need);
+
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.workspace.is_none());
+        assert_eq!(app.workspace_skip.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(app.host_selected, 1);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let list = buffer_text(terminal.backend().buffer());
+        assert!(list.contains("▸ beta"), "{list}");
+        assert!(list.contains("Enter workspace"), "{list}");
+
+        // The same Enter route works in the gpu view.
+        app.cfg.view = View::Gpu;
+        press(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.workspace.as_ref().map(|w| (w.idx, w.tab)),
+            Some((1, WorkspaceTab::Overview))
+        );
+    }
+
+    #[test]
+    fn offline_hosts_are_selectable_and_their_workspace_explains_the_error() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut offline = Host::new("zzz-offline".into());
+        offline.tried = true;
+        offline.online = false;
+        offline.error = Some("timed out".into());
+        let mut app = net_app(&roles, vec![card_host("alpha", 0), offline]);
+        app.cfg.view = View::Gpu;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 36)).unwrap();
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.host_selected, 1);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let list = buffer_text(terminal.backend().buffer());
+        assert!(list.contains("▸ offline zzz-offline"), "{list}");
+        press(&mut app, key(KeyCode::Enter));
+        let ws = app.workspace.as_ref().expect("offline host workspace");
+        assert_eq!((ws.idx, ws.tab), (1, WorkspaceTab::Overview));
+        let (lines, _) = workspace_lines(&app, ws);
+        let body: String = lines
+            .iter()
+            .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>() + "\n")
+            .collect();
+        assert!(body.contains("offline zzz-offline"), "{body}");
+        assert!(body.contains("timed out"), "{body}");
+    }
+
+    #[test]
+    fn non_agent_workspace_fetches_agent_facts_on_demand() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = net_app(&roles, vec![card_host("alpha", 0)]);
+        app.cfg.view = View::All;
+        app.opts.ssh = "/bin/false".into();
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.workspace_agent_due);
+        let (tx, rx) = mpsc::channel();
+        maybe_start_workspace_agent_probe(&mut app, &tx);
+        assert!(!app.workspace_agent_due);
+        assert!(app.workspace_agent_inflight[0]);
+        assert!(app.hosts[0].agent.as_ref().unwrap().checking);
+        // A second call while the probe is in flight does not start another.
+        maybe_start_workspace_agent_probe(&mut app, &tx);
+        let msg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on-demand agent probe result");
+        let Msg::AgentRemote(idx, seq, probe, at) = msg else {
+            panic!("unexpected message");
+        };
+        assert_eq!(idx, 0);
+        assert!(probe.ssh_error.is_some(), "probe: {probe:?}");
+        // Mirror the watch-loop handler.
+        app.workspace_agent_inflight[idx] = false;
+        apply_agent_remote(&mut app, idx, seq, *probe, at);
+        let st = app.hosts[0].agent.as_ref().unwrap();
+        assert!(!st.checking);
+        assert!(st.last.is_some());
+        let ws = app.workspace.clone().unwrap();
+        let (lines, _) = workspace_lines(&app, &ws);
+        let body: String = lines
+            .iter()
+            .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>() + "\n")
+            .collect();
+        assert!(body.contains("agent"), "{body}");
+        assert!(body.contains("ssh:"), "{body}");
+
+        // On a non-resource tab the agent probe is not started eagerly.
+        press(&mut app, key(KeyCode::Esc));
+        press(&mut app, key(KeyCode::Enter));
+        press(&mut app, key(KeyCode::Char('2')));
+        app.workspace_agent_due = true;
+        maybe_start_workspace_agent_probe(&mut app, &tx);
+        assert!(app.workspace_agent_due, "deferred until overview/agent tab");
+        assert!(!app.workspace_agent_inflight[0]);
+        // Switching back to overview with r arms it again.
+        press(&mut app, key(KeyCode::Char('r')));
+        assert!(app.workspace_agent_due);
+        assert!(app.workspace_probe_due);
     }
 
     fn card_host(alias: &str, mem_used: i64) -> Host {
@@ -1342,7 +6693,42 @@ mod tests {
             samples: HashMap::new(),
             stable: HashSet::new(),
             highlight_bg: None,
+            footer_bg: None,
             notice: None,
+            net_selected: 0,
+            net_confirm: None,
+            net_busy: None,
+            pending_op: None,
+            opts: test_ssh_opts(),
+            proxy_seq: Arc::new(AtomicU64::new(0)),
+            proxy_min_seq: Vec::new(),
+            agent_selected: 0,
+            workspace: None,
+            workspace_probe_inflight: vec![false; 1],
+            workspace_probe_due: false,
+            workspace_probe_last: None,
+            workspace_agent_inflight: vec![false; 1],
+            workspace_agent_due: false,
+            workspace_skip: Arc::new(AtomicUsize::new(usize::MAX)),
+            agent_checked: HashSet::new(),
+            agent_models: HashMap::new(),
+            agent_key: None,
+            agent_key_menu: None,
+            agent_model_picker: None,
+            agent_confirm: None,
+            agent_tui_confirm: None,
+            agent_update_confirm: None,
+            agent_report: None,
+            agent_busy: None,
+            harness_proxy_panel: None,
+            harness_proxy_confirm: None,
+            harness_req_seq: 0,
+            pending_agent: None,
+            tui_request: None,
+            agent_seq: Arc::new(AtomicU64::new(0)),
+            agent_min_seq: Vec::new(),
+            host_selected: 0,
+            host_scroll: false,
         };
 
         app.update_stability(0);
@@ -1397,7 +6783,42 @@ mod tests {
             samples: HashMap::new(),
             stable: HashSet::new(),
             highlight_bg: None,
+            footer_bg: None,
             notice: None,
+            net_selected: 0,
+            net_confirm: None,
+            net_busy: None,
+            pending_op: None,
+            opts: test_ssh_opts(),
+            proxy_seq: Arc::new(AtomicU64::new(0)),
+            proxy_min_seq: Vec::new(),
+            agent_selected: 0,
+            workspace: None,
+            workspace_probe_inflight: vec![false; 2],
+            workspace_probe_due: false,
+            workspace_probe_last: None,
+            workspace_agent_inflight: vec![false; 2],
+            workspace_agent_due: false,
+            workspace_skip: Arc::new(AtomicUsize::new(usize::MAX)),
+            agent_checked: HashSet::new(),
+            agent_models: HashMap::new(),
+            agent_key: None,
+            agent_key_menu: None,
+            agent_model_picker: None,
+            agent_confirm: None,
+            agent_tui_confirm: None,
+            agent_update_confirm: None,
+            agent_report: None,
+            agent_busy: None,
+            harness_proxy_panel: None,
+            harness_proxy_confirm: None,
+            harness_req_seq: 0,
+            pending_agent: None,
+            tui_request: None,
+            agent_seq: Arc::new(AtomicU64::new(0)),
+            agent_min_seq: Vec::new(),
+            host_selected: 0,
+            host_scroll: false,
         };
 
         let (text, count) = app.panel_text();
@@ -1435,6 +6856,68 @@ mod tests {
     }
 
     #[test]
+    fn view_cadence_is_slow_for_data_and_keeps_gpu_fast() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.probe_interval_secs(), 5);
+        cfg.view = View::Data;
+        assert_eq!(cfg.probe_interval_secs(), 60);
+        let now = Instant::now();
+        assert!(disk_probe_due(&cfg, Some(now), now));
+        cfg.view = View::Gpu;
+        assert_eq!(cfg.probe_interval_secs(), 5);
+        assert!(!disk_probe_due(&cfg, Some(now), now));
+        assert!(disk_probe_due(&cfg, None, now));
+        let later = now + Duration::from_secs(cfg.disk_interval);
+        assert!(disk_probe_due(&cfg, Some(now), later));
+        // User-configured disk cadence also governs the data view refresh.
+        cfg.view = View::Data;
+        cfg.interval = 10;
+        cfg.disk_interval = 90;
+        assert_eq!(cfg.probe_interval_secs(), 90);
+        let last = Mutex::new(Instant::now() - Duration::from_secs(IDLE_AFTER_SECS + 1));
+        assert_eq!(effective_interval(&cfg, &last).as_secs(), 90);
+    }
+
+    #[test]
+    fn extra_harness_rows_are_selectable_checkable_and_open_the_model_picker() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut probe = full_agent_probe();
+        probe.agents.push(agent::AgentRow {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            installed: true,
+            cli_missing: false,
+            model: Some("magpie/auto/demo".into()),
+        });
+        let hosts = vec![agent_test_host("alpha", probe)];
+        let mut app = agent_app(&roles, hosts);
+        press(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Overview);
+        press(&mut app, key(KeyCode::Char('a')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+        assert_eq!(app.workspace_agent_rows().len(), 5);
+        for _ in 0..4 {
+            press(&mut app, key(KeyCode::Down));
+        }
+        assert_eq!(app.workspace.as_ref().unwrap().selected_agent, 4);
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(app.agent_checked.contains("opencode"));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let ws_text = buffer_text(terminal.backend().buffer());
+        assert!(ws_text.contains("[x] OpenCode"), "{ws_text}");
+        press(&mut app, key(KeyCode::Char('m')));
+        let picker = app.agent_model_picker.as_ref().expect("model picker");
+        assert_eq!(picker.agent_id, "opencode");
+        assert_eq!(picker.agent_name, "OpenCode");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let picker_text = buffer_text(terminal.backend().buffer());
+        assert!(picker_text.contains("model · OpenCode"), "{picker_text}");
+        assert!(picker_text.contains("magpie/auto/demo"), "{picker_text}");
+    }
+
+    #[test]
     fn offline_backoff_doubles_and_caps() {
         let secs = |streak| offline_delay(30, streak).as_secs();
         assert_eq!(secs(1), 30);
@@ -1443,5 +6926,2124 @@ mod tests {
         assert_eq!(secs(4), 240);
         assert_eq!(secs(5), 300);
         assert_eq!(secs(20), 300);
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn net_local(alias: &str, status: proxy::LocalStatus) -> LocalService {
+        let label = format!("local.remote-state.proxy.{alias}");
+        let mut local = LocalService::missing(label);
+        local.status = status;
+        if status != proxy::LocalStatus::Missing {
+            local.plist = Some(Path::new("/tmp/fake.plist").to_path_buf());
+            local.forward = proxy::parse_forward("127.0.0.1:27890:127.0.0.1:7897");
+            if status == proxy::LocalStatus::Running {
+                local.pid = Some(42);
+            }
+        }
+        local
+    }
+
+    fn net_host(alias: &str, status: proxy::LocalStatus) -> Host {
+        let mut h = Host::new(alias.into());
+        h.proxy = Some(ProxyState::new(net_local(alias, status)));
+        let mut mlocal = LocalService::missing(format!("local.remote-state.magpie.{alias}"));
+        mlocal.status = status;
+        h.magpie = Some(MagpieState::new(mlocal));
+        h
+    }
+
+    fn net_app<'a>(roles: &'a Roles, hosts: Vec<Host>) -> App<'a> {
+        let cfg = Config {
+            view: View::Net,
+            watch: true,
+            ..Default::default()
+        };
+        let probe_slots = hosts.len();
+        App {
+            width: 120,
+            cfg,
+            hosts,
+            roles,
+            scroll: 0,
+            sort_free: false,
+            need_mib: NEED_STEP_MIB,
+            total_mib: 0,
+            filter_input: None,
+            samples: HashMap::new(),
+            stable: HashSet::new(),
+            highlight_bg: None,
+            footer_bg: None,
+            notice: None,
+            net_selected: 0,
+            net_confirm: None,
+            net_busy: None,
+            pending_op: None,
+            opts: test_ssh_opts(),
+            proxy_seq: Arc::new(AtomicU64::new(0)),
+            proxy_min_seq: vec![[0, 0]; 2],
+            agent_selected: 0,
+            workspace: None,
+            workspace_probe_inflight: vec![false; probe_slots],
+            workspace_probe_due: false,
+            workspace_probe_last: None,
+            workspace_agent_inflight: vec![false; probe_slots],
+            workspace_agent_due: false,
+            workspace_skip: Arc::new(AtomicUsize::new(usize::MAX)),
+            agent_checked: HashSet::new(),
+            agent_models: HashMap::new(),
+            agent_key: None,
+            agent_key_menu: None,
+            agent_model_picker: None,
+            agent_confirm: None,
+            agent_tui_confirm: None,
+            agent_update_confirm: None,
+            agent_report: None,
+            agent_busy: None,
+            harness_proxy_panel: None,
+            harness_proxy_confirm: None,
+            harness_req_seq: 0,
+            pending_agent: None,
+            tui_request: None,
+            agent_seq: Arc::new(AtomicU64::new(0)),
+            agent_min_seq: Vec::new(),
+            host_selected: 0,
+            host_scroll: false,
+        }
+    }
+
+    #[test]
+    fn net_keys_select_confirm_and_block_while_busy() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            net_host("alpha", proxy::LocalStatus::Missing),
+            net_host("beta", proxy::LocalStatus::Stopped),
+        ];
+        let mut app = net_app(&roles, hosts);
+        assert_eq!(app.net_selected, 0);
+        // Two selectable rows per host: proxy then magpie.
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.net_selected, 1);
+        press(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.net_selected, 0);
+        press(&mut app, key(KeyCode::End));
+        assert_eq!(app.net_selected, 3);
+        press(&mut app, key(KeyCode::Home));
+        assert_eq!(app.net_selected, 0);
+
+        // Missing host: install opens a plan, stop/uninstall explain refusal.
+        press(&mut app, key(KeyCode::Char('i')));
+        let confirm = app.net_confirm.as_ref().expect("install plan");
+        assert_eq!(confirm.idx, 0);
+        assert_eq!(confirm.action, NetAction::Ensure);
+        // beta's configured port 27890 is avoided even though it is stopped.
+        assert_eq!(confirm.plan.port, Some(27891));
+        assert!(confirm.plan.title.contains("Install"));
+        // Modal ignores q and unrelated keys; Esc cancels without quitting.
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.net_confirm.is_some());
+        assert!(app.pending_op.is_none());
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.net_confirm.is_none());
+        press(&mut app, key(KeyCode::Char('s')));
+        assert!(app.net_confirm.is_none());
+        assert!(app.notice.is_some());
+        press(&mut app, key(KeyCode::Char('u')));
+        assert!(app.net_confirm.is_none());
+
+        // Magpie row of a missing host: install opens a magpie plan on the
+        // fixed remote port; stop/uninstall explain refusal.
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.net_selected, 1);
+        press(&mut app, key(KeyCode::Char('i')));
+        let confirm = app.net_confirm.as_ref().expect("magpie install plan");
+        assert_eq!(confirm.channel, NetChannel::Magpie);
+        assert_eq!(confirm.plan.channel, NetChannel::Magpie);
+        assert_eq!(confirm.plan.port, Some(34250));
+        assert!(confirm.plan.title.contains("Magpie"));
+        app.net_confirm = None;
+
+        // Stopped host: stop/uninstall plans exist; Enter hands off to the loop.
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.net_selected, 2);
+        press(&mut app, key(KeyCode::Char('s')));
+        let confirm = app.net_confirm.as_ref().expect("stop plan");
+        assert_eq!(confirm.action, NetAction::Stop);
+        assert_eq!(confirm.alias, "beta");
+        assert_eq!(confirm.channel, NetChannel::Proxy);
+        press(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.pending_op,
+            Some((1, NetChannel::Proxy, NetAction::Stop))
+        );
+        assert!(app.net_confirm.is_none());
+
+        press(&mut app, key(KeyCode::Char('u')));
+        assert_eq!(
+            app.net_confirm.as_ref().map(|c| c.action),
+            Some(NetAction::Uninstall)
+        );
+        app.net_confirm = None;
+        app.pending_op = None;
+
+        // While an operation runs, keys are locked (including quit).
+        app.net_busy = Some(NetBusy {
+            idx: 1,
+            channel: NetChannel::Proxy,
+            alias: "beta".into(),
+            action: NetAction::Stop,
+            started: Instant::now(),
+        });
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        press(&mut app, key(KeyCode::Char('i')));
+        press(&mut app, key(KeyCode::Char('s')));
+        assert!(app.net_confirm.is_none());
+        assert!(app.pending_op.is_none());
+    }
+
+    #[test]
+    fn net_outcome_applies_state_and_ignores_stale_proxy_messages() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            net_host("alpha", proxy::LocalStatus::Missing),
+            net_host("beta", proxy::LocalStatus::Missing),
+        ];
+        let mut app = net_app(&roles, hosts);
+        app.proxy_seq = Arc::new(AtomicU64::new(5));
+        app.net_busy = Some(NetBusy {
+            idx: 0,
+            channel: NetChannel::Proxy,
+            alias: "alpha".into(),
+            action: NetAction::Ensure,
+            started: Instant::now(),
+        });
+        assert!(!app.net_seq_ok(0, NetChannel::Proxy, 99));
+        assert!(app.net_seq_ok(1, NetChannel::Proxy, 1));
+        assert!(
+            app.net_seq_ok(0, NetChannel::Magpie, 1),
+            "a proxy action must not block magpie results"
+        );
+
+        let local = net_local("alpha", proxy::LocalStatus::Running);
+        let probe = RemoteProbe {
+            ssh_error: None,
+            env_present: true,
+            env_port: Some(27890),
+            listeners: vec![proxy::Listener {
+                port: 27890,
+                addr: "127.0.0.1".into(),
+            }],
+            reach: proxy::Reach::Ok {
+                code: 204,
+                latency_ms: 8,
+            },
+        };
+        let outcome = OpOutcome {
+            idx: 0,
+            channel: NetChannel::Proxy,
+            action: NetAction::Ensure,
+            kind: OpKind::Ok,
+            message: "proxy_on usable on :27890".into(),
+            local: Some(local),
+            probe: Some(probe),
+            magpie: None,
+            checked_at: Some("12:34:56".into()),
+        };
+        finish_net_op(&mut app, outcome);
+        assert!(app.net_busy.is_none());
+        assert_eq!(app.proxy_min_seq[0][0], 6);
+        assert!(!app.net_seq_ok(0, NetChannel::Proxy, 5));
+        assert!(app.net_seq_ok(0, NetChannel::Proxy, 6));
+        assert!(
+            app.net_seq_ok(0, NetChannel::Magpie, 1),
+            "proxy action only invalidates proxy results"
+        );
+        let st = app.hosts[0].proxy.as_ref().unwrap();
+        assert_eq!(st.local.status, proxy::LocalStatus::Running);
+        assert_eq!(st.local.port(), Some(27890));
+        assert_eq!(st.remote.checked_at.as_deref(), Some("12:34:56"));
+        assert_eq!(st.health(&app.cfg.local.proxy), Health::Ok);
+        assert!(app.notice.as_ref().unwrap().0.contains("usable on :27890"));
+
+        // Uninstall outcome resets the remote state (missing host).
+        let outcome = OpOutcome {
+            idx: 0,
+            channel: NetChannel::Proxy,
+            action: NetAction::Uninstall,
+            kind: OpKind::Ok,
+            message: "uninstalled".into(),
+            local: Some(net_local("alpha", proxy::LocalStatus::Missing)),
+            probe: None,
+            magpie: None,
+            checked_at: None,
+        };
+        finish_net_op(&mut app, outcome);
+        let st = app.hosts[0].proxy.as_ref().unwrap();
+        assert_eq!(st.local.status, proxy::LocalStatus::Missing);
+        assert!(st.remote.last.is_none());
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn net_draw_renders_selection_confirm_and_busy_overlays() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            net_host("alpha", proxy::LocalStatus::Missing),
+            net_host("beta", proxy::LocalStatus::Missing),
+        ];
+        let mut app = net_app(&roles, hosts);
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("▌ alpha"), "{text}");
+        assert!(text.contains("▸ proxy"), "{text}");
+        assert!(text.contains("CHANNEL"), "{text}");
+        assert!(text.contains("i/Enter ensure"), "{text}");
+
+        press(&mut app, key(KeyCode::Char('i')));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("Install and enable proxy forwarding"),
+            "{text}"
+        );
+        assert!(text.contains("Enter confirm"), "{text}");
+        assert!(text.contains("Esc cancel"), "{text}");
+        assert!(text.contains(":27890"), "{text}");
+
+        app.net_confirm = None;
+        app.net_busy = Some(NetBusy {
+            idx: 0,
+            channel: NetChannel::Proxy,
+            alias: "alpha".into(),
+            action: NetAction::Ensure,
+            started: Instant::now(),
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("proxy operation"), "{text}");
+        assert!(text.contains("install/repair"), "{text}");
+        assert!(
+            text.contains("keys are locked until this finishes"),
+            "{text}"
+        );
+    }
+
+    fn magpie_ready_probe(port: u16) -> MagpieProbe {
+        MagpieProbe {
+            ssh_error: None,
+            listeners: vec![proxy::Listener {
+                port,
+                addr: "127.0.0.1".into(),
+            }],
+            reach: proxy::Reach::Ok {
+                code: 200,
+                latency_ms: 6,
+            },
+            installed: true,
+            running: true,
+            version: Some("0.1.6776".into()),
+            provider: crate::magpie::ProviderCheck::Points,
+        }
+    }
+
+    #[test]
+    fn net_magpie_outcome_is_isolated_per_channel_and_invalidates_only_magpie() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            net_host("alpha", proxy::LocalStatus::Running),
+            net_host("beta", proxy::LocalStatus::Missing),
+        ];
+        let mut app = net_app(&roles, hosts);
+        app.proxy_seq = Arc::new(AtomicU64::new(10));
+        app.net_busy = Some(NetBusy {
+            idx: 0,
+            channel: NetChannel::Magpie,
+            alias: "alpha".into(),
+            action: NetAction::Ensure,
+            started: Instant::now(),
+        });
+        assert!(!app.net_seq_ok(0, NetChannel::Magpie, 99));
+        assert!(app.net_seq_ok(0, NetChannel::Proxy, 1));
+        assert!(app.net_seq_ok(1, NetChannel::Magpie, 1));
+
+        let mut mlocal = LocalService::missing("local.remote-state.magpie.alpha".into());
+        mlocal.status = proxy::LocalStatus::Running;
+        mlocal.pid = Some(43);
+        mlocal.forward = proxy::parse_forward("127.0.0.1:34250:127.0.0.1:3425");
+        let outcome = OpOutcome {
+            idx: 0,
+            channel: NetChannel::Magpie,
+            action: NetAction::Ensure,
+            kind: OpKind::Ok,
+            message: "Magpie tunnel usable on :34250".into(),
+            local: Some(mlocal),
+            probe: None,
+            magpie: Some(magpie_ready_probe(34250)),
+            checked_at: Some("12:34:56".into()),
+        };
+        let proxy_before = app.hosts[0].proxy.clone();
+        finish_net_op(&mut app, outcome);
+        assert!(app.net_busy.is_none());
+        assert_eq!(app.proxy_min_seq[0][1], 11);
+        assert_eq!(app.proxy_min_seq[0][0], 0);
+        assert!(!app.net_seq_ok(0, NetChannel::Magpie, 10));
+        assert!(app.net_seq_ok(0, NetChannel::Magpie, 11));
+        assert!(
+            app.net_seq_ok(0, NetChannel::Proxy, 1),
+            "a magpie action must not invalidate proxy results"
+        );
+        let st = app.hosts[0].magpie.as_ref().unwrap();
+        assert_eq!(st.local.status, proxy::LocalStatus::Running);
+        assert_eq!(st.local.port(), Some(34250));
+        assert_eq!(st.remote.checked_at.as_deref(), Some("12:34:56"));
+        assert_eq!(st.health(&app.cfg.local.magpie, "alpha"), Health::Ok);
+        // Proxy channel is untouched by a Magpie outcome.
+        let proxy_after = app.hosts[0].proxy.clone().unwrap();
+        let proxy_before = proxy_before.unwrap();
+        assert_eq!(proxy_after.local.status, proxy_before.local.status);
+        assert_eq!(
+            proxy_after.remote.checked_at,
+            proxy_before.remote.checked_at
+        );
+        assert!(
+            app.notice.as_ref().unwrap().0.contains("magpie"),
+            "{:?}",
+            app.notice
+        );
+    }
+
+    fn full_agent_probe() -> AgentProbe {
+        let text = "GB\t1\nGM\t1\t0.1.6896\nGP\tpoints\t127.0.0.1:34250\nAX\t/home/u/.local/bin/magpie\nAR\tserve\n\
+AL\t  Claude Code   mac/auto/x  ·  ~/.claude/settings.json\n\
+AL\t  Pi   mac/group/demo  ·  ~/.pi/agent/settings.json\n\
+AL\t  Codex   demo-current  ·  ~/.codex/config.toml\n\
+AL\t  Antigravity CLI   —  ·  ~/.gemini/antigravity-cli/settings.json\n\
+AM\tclaude\t0\tClaude Code model mac/auto/x\nAM\tpi\t0\tPi model mac/group/demo\n\
+AM\tcodex\t0\tCodex model demo-current\nAM\tagy\t0\tAntigravity CLI model default\n\
+PX\t0\tRemote magpie  mac\nPV\t  chat       http://127.0.0.1:34250/v1\n\
+PV\t  key        sk-…abcd\nPV\t  models     2 exposed · fetched 2m ago\n\
+PV\t             mac/auto/x  X\nPV\t             mac/group/demo  M\n\
+AD\t1\tactive\t7897\t1\nAI\tyes\n";
+        agent::parse_agent_probe(text, 34250)
+    }
+
+    fn missing_provider_probe() -> AgentProbe {
+        let text =
+            "GB\t1\nGM\t1\t0.1.6896\nGP\tmissing\tmac\nAX\t/home/u/.local/bin/magpie\nAR\tserve\n\
+AL\t  Claude Code   CLI not found   ~/.claude/settings.json\n\
+AM\tclaude\t0\t\nPX\t1\tno provider \"mac\"\nAD\t1\tactive\t7897\t1\nAI\tyes\n";
+        agent::parse_agent_probe(text, 34250)
+    }
+
+    fn agent_test_host(alias: &str, probe: AgentProbe) -> Host {
+        let mut h = net_host(alias, proxy::LocalStatus::Missing);
+        h.agent = Some(AgentState {
+            last: Some(probe),
+            checked_at: Some("12:00:00".into()),
+            checking: false,
+        });
+        h
+    }
+
+    fn agent_app<'a>(roles: &'a Roles, hosts: Vec<Host>) -> App<'a> {
+        let mut app = net_app(roles, hosts);
+        app.cfg.view = View::Agent;
+        app.agent_min_seq = vec![0; app.hosts.len()];
+        app
+    }
+
+    #[test]
+    fn agent_board_workspace_keys_and_tabs() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            agent_test_host("alpha", full_agent_probe()),
+            agent_test_host("beta", full_agent_probe()),
+        ];
+        let mut app = agent_app(&roles, hosts);
+
+        // Board selection clamps at both ends and skips to first/last.
+        assert_eq!(app.agent_selected, 0);
+        press(&mut app, key(KeyCode::Up));
+        assert_eq!(app.agent_selected, 0);
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.agent_selected, 1);
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.agent_selected, 1);
+        press(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.agent_selected, 0);
+        press(&mut app, key(KeyCode::End));
+        assert_eq!(app.agent_selected, 1);
+        press(&mut app, key(KeyCode::Char('g')));
+        assert_eq!(app.agent_selected, 0);
+
+        // Board renders each heading once and asks Enter to open.
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let board = buffer_text(terminal.backend().buffer());
+        let alpha_head = board.matches("▌ alpha").count() + board.matches("▸ alpha").count();
+        let beta_head = board.matches("▌ beta").count() + board.matches("▸ beta").count();
+        assert_eq!(alpha_head, 1, "{board}");
+        assert_eq!(beta_head, 1, "{board}");
+        assert!(board.contains("Enter opens host workspace"), "{board}");
+        assert!(board.contains("key ✓ set"), "{board}");
+
+        // Enter opens the host workspace on its overview; `a` jumps to the
+        // agent section.
+        press(&mut app, key(KeyCode::Enter));
+        let ws = app.workspace.as_ref().expect("workspace open");
+        assert_eq!(ws.idx, 0);
+        assert_eq!(ws.tab, WorkspaceTab::Overview);
+        assert!(app.workspace_probe_due);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let overview = buffer_text(terminal.backend().buffer());
+        assert!(overview.contains("[overview]"), "{overview}");
+        assert!(overview.contains(" gpu "), "{overview}");
+        assert!(overview.contains(" data "), "{overview}");
+        assert!(overview.contains(" net "), "{overview}");
+        assert!(overview.contains(" agent "), "{overview}");
+        assert!(overview.contains("magpie"), "{overview}");
+        assert!(
+            overview.contains("g gpu · d data · n net · a agent"),
+            "{overview}"
+        );
+        press(&mut app, key(KeyCode::Char('a')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+        assert_eq!(app.workspace.as_ref().unwrap().selected_agent, 0);
+        assert!(app.agent_checked.is_empty());
+
+        // Checkboxes start empty and toggle only the selected agent.
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(app.agent_checked.contains("claude"));
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_agent, 2);
+        press(&mut app, key(KeyCode::Up));
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(app.agent_checked.contains("pi"));
+        assert!(!app.agent_checked.contains("codex"));
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(!app.agent_checked.contains("pi"));
+        press(&mut app, key(KeyCode::Up));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_agent, 0);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let ws_text = buffer_text(terminal.backend().buffer());
+        assert!(ws_text.contains("[agent]"), "{ws_text}");
+        assert!(ws_text.contains(" net "), "{ws_text}");
+        assert!(ws_text.contains("[x] Claude Code"), "{ws_text}");
+        assert!(ws_text.contains("[ ] Pi"), "{ws_text}");
+        assert!(ws_text.contains("default → mac/auto/x"), "{ws_text}");
+        assert!(ws_text.contains("gateway key"), "{ws_text}");
+        assert!(ws_text.contains("Apply"), "{ws_text}");
+        let (copy, _) = app.panel_text();
+        assert!(copy.contains("[x] Claude Code"), "{copy}");
+        assert_eq!(copy.matches("▌ alpha").count(), 1, "{copy}");
+
+        // Tab / arrows cycle through every host section; number keys jump
+        // directly; Esc closes and clears transient checks, picks and key.
+        press(&mut app, key(KeyCode::Tab));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Overview);
+        press(&mut app, key(KeyCode::Right));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Gpu);
+        press(&mut app, key(KeyCode::Left));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Overview);
+        press(&mut app, key(KeyCode::BackTab));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+        press(&mut app, key(KeyCode::Char('4')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Net);
+        press(&mut app, key(KeyCode::Char('5')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+
+        app.agent_models
+            .insert("claude".into(), "mac/group/demo".into());
+        app.agent_key = Some(PendingKey {
+            label: "new key 'alpha' on this Mac".into(),
+            spec: KeySpec::Create {
+                name: "alpha".into(),
+            },
+        });
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(app.workspace.is_none());
+        assert!(app.agent_checked.is_empty());
+        assert!(app.agent_models.is_empty());
+        assert!(app.agent_key.is_none());
+
+        // q still quits from the board.
+        assert!(press(&mut app, key(KeyCode::Char('q'))));
+    }
+
+    #[test]
+    fn agent_board_enter_a_n_open_host_workspace_sections_and_title_says_provider_ready() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            agent_test_host("alpha", full_agent_probe()),
+            agent_test_host("beta", full_agent_probe()),
+        ];
+        let mut app = agent_app(&roles, hosts);
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let board = buffer_text(terminal.backend().buffer());
+        assert!(board.contains("provider ready"), "{board}");
+        assert!(!board.contains(" 0 ready"), "{board}");
+        assert!(board.contains("a agent · n net"), "{board}");
+
+        // Select beta: Enter opens the host workspace overview; a/n open the
+        // same host directly on their section.
+        press(&mut app, key(KeyCode::Char('j')));
+        press(&mut app, key(KeyCode::Char('n')));
+        let ws = app.workspace.as_ref().expect("workspace open via n");
+        assert_eq!(ws.idx, 1);
+        assert_eq!(ws.tab, WorkspaceTab::Net);
+        press(&mut app, key(KeyCode::Esc));
+        press(&mut app, key(KeyCode::Char('a')));
+        let ws = app.workspace.as_ref().expect("workspace open via a");
+        assert_eq!(ws.idx, 1);
+        assert_eq!(ws.tab, WorkspaceTab::Agent);
+        press(&mut app, key(KeyCode::Esc));
+        press(&mut app, key(KeyCode::Enter));
+        let ws = app.workspace.as_ref().expect("workspace open via Enter");
+        assert_eq!(ws.idx, 1);
+        assert_eq!(ws.tab, WorkspaceTab::Overview);
+    }
+
+    #[test]
+    fn failed_apply_retains_key_secret_for_retry_and_success_clears_it() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        app.open_workspace(0);
+        let secret = ["test", "retained", "secret"].join("-");
+        let retry = PendingKey {
+            label: "new key 'alpha' on this Mac".into(),
+            spec: KeySpec::Created {
+                secret: secret.clone(),
+            },
+        };
+        let failed = AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: false,
+                text: "Provider mac: connection failed".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+        };
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Apply,
+            failed,
+            None,
+            None,
+            Some(retry.clone()),
+        );
+        let kept = app.agent_key.as_ref().expect("failed Apply retains key");
+        assert_eq!(kept.label, "new key 'alpha' on this Mac");
+        match &kept.spec {
+            KeySpec::Created {
+                secret: kept_secret,
+            } => assert_eq!(kept_secret, &secret),
+            _ => panic!("expected retained created key"),
+        }
+        let notice = &app.notice.as_ref().unwrap().0;
+        assert!(
+            notice.contains("gateway key retained in memory for retry"),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains(&secret),
+            "secret leaked in notice: {notice}"
+        );
+        assert!(!kept.label.contains(&secret));
+
+        // Next Apply sees the retained key and goes straight to confirmation
+        // instead of opening the key menu or creating another local key.
+        app.agent_report = None;
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(
+            app.agent_key_menu.is_none(),
+            "retained key must skip key menu"
+        );
+        assert!(app.agent_confirm.is_some());
+        app.agent_confirm = None;
+
+        // Success clears the retained secret even if a retry value was passed.
+        let ok_report = AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: true,
+                text: "Done".into(),
+            }],
+            manual: Vec::new(),
+            notes: Vec::new(),
+        };
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Apply,
+            ok_report,
+            None,
+            None,
+            Some(retry.clone()),
+        );
+        assert!(app.agent_key.is_none(), "success must drop the key secret");
+
+        // Update failures never retain a gateway key.
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Update,
+            AgentReport {
+                title: "Update Magpie · alpha".into(),
+                steps: Vec::new(),
+                manual: Vec::new(),
+                notes: Vec::new(),
+            },
+            None,
+            None,
+            Some(retry),
+        );
+        assert!(app.agent_key.is_none());
+    }
+
+    #[test]
+    fn agent_key_menu_removes_local_key_only_after_confirmation() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        app.open_workspace(0);
+        let removable = GatewayKey {
+            id: "k1".into(),
+            name: "laptop".into(),
+            state: "enabled".into(),
+            masked: "sk-…abcd".into(),
+            access: "full".into(),
+        };
+        press(&mut app, key(KeyCode::Char('k')));
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.keys = vec![removable];
+            menu.selected = 2;
+        }
+        press(&mut app, key(KeyCode::Char('d')));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::ConfirmRemove);
+            assert_eq!(menu.remove_target.as_ref().unwrap().id, "k1");
+            assert_eq!(menu.keys.len(), 1);
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            shown.contains("Remove local gateway key 'laptop'?"),
+            "{shown}"
+        );
+        assert!(shown.contains("magpie gateway-key remove"), "{shown}");
+        assert!(shown.contains("cannot be undone"), "{shown}");
+        // Esc backs out without changing the list or calling the CLI.
+        press(&mut app, key(KeyCode::Esc));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert!(menu.remove_target.is_none());
+            assert_eq!(menu.keys.len(), 1);
+        }
+
+        // A failed CLI removal keeps the key listed and reports the error.
+        app.agent_key = Some(PendingKey {
+            label: "existing key 'laptop'".into(),
+            spec: KeySpec::Existing {
+                secret: "test-secret".into(),
+            },
+        });
+        press(&mut app, key(KeyCode::Char('d')));
+        apply_agent_key_removed(
+            &mut app,
+            Err("magpie gateway-key remove failed: busy".into()),
+        );
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert_eq!(menu.keys.len(), 1);
+            assert!(!menu.removing);
+            assert!(menu.error.as_deref().unwrap().contains("busy"));
+        }
+        assert!(app.agent_key.is_some(), "failed removal leaves pending key");
+
+        // Success updates the list and clears a pending selection for that key.
+        press(&mut app, key(KeyCode::Char('d')));
+        apply_agent_key_removed(&mut app, Ok(()));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert!(menu.keys.is_empty());
+            assert!(menu.error.is_none());
+            let info = menu.info.as_deref().unwrap();
+            assert!(
+                info.contains("removed local gateway key 'laptop' (k1)"),
+                "{info}"
+            );
+            assert!(info.contains("pending key selection cleared"), "{info}");
+        }
+        assert!(app.agent_key.is_none());
+
+        // While the CLI call is in flight the menu locks all keys, including Esc.
+        let menu = app.agent_key_menu.as_mut().unwrap();
+        menu.stage = KeyMenuStage::ConfirmRemove;
+        menu.removing = true;
+        menu.remove_target = Some(GatewayKey {
+            id: "k1".into(),
+            name: "laptop".into(),
+            state: "enabled".into(),
+            masked: "sk-…abcd".into(),
+            access: "full".into(),
+        });
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.agent_key_menu.is_some());
+        assert!(app.agent_key_menu.as_ref().unwrap().removing);
+    }
+
+    #[test]
+    fn ctrl_c_on_agent_report_leaves_tui_immediately() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.agent_report = Some(AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![Step {
+                ok: false,
+                text: "Provider mac: refresh failed".into(),
+            }],
+            manual: vec!["magpie provider refresh mac".into()],
+            notes: Vec::new(),
+        });
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(press(&mut app, ctrl_c));
+    }
+
+    fn workspace_resource_host(alias: &str) -> Host {
+        let mut h = agent_test_host(alias, full_agent_probe());
+        let mut net = net_host(alias, proxy::LocalStatus::Running);
+        h.proxy = net.proxy.take();
+        h.magpie = net.magpie.take();
+        h.online = true;
+        h.tried = true;
+        h.info = Some(model::HostInfo {
+            hostname: "node-a".into(),
+            kernel: "6.8.0".into(),
+            nproc: 64,
+            load: [1.25, 0.8, 0.5],
+            uptime: 90_000,
+            mem_total: 64 * 1024 * 1024,
+            mem_avail: 32 * 1024 * 1024,
+        });
+        h.gpus = vec![
+            model::Gpu {
+                index: 0,
+                name: "NVIDIA A100-SXM4-80GB".into(),
+                util: 0,
+                mem_used: 4096,
+                mem_total: 81920,
+                temp: 35,
+                power: 50.0,
+                ..Default::default()
+            },
+            model::Gpu {
+                index: 1,
+                name: "NVIDIA A100-SXM4-80GB".into(),
+                util: 80,
+                mem_used: 81920 - 20480,
+                mem_total: 81920,
+                temp: 70,
+                power: 300.0,
+                ..Default::default()
+            },
+        ];
+        h.fs = vec![
+            model::Fs {
+                mount: "/".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sda".into(),
+                size: 200 * 1024 * 1024,
+                used: 100 * 1024 * 1024,
+                avail: 100 * 1024 * 1024,
+            },
+            model::Fs {
+                mount: "/data".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sdb".into(),
+                size: 100 * 1024 * 1024,
+                used: 40 * 1024 * 1024,
+                avail: 60 * 1024 * 1024,
+            },
+        ];
+        h.layout = Some(local::HostLayout {
+            host: alias.into(),
+            name: "demo".into(),
+            paths: vec![("DATA".into(), "/data".into())],
+        });
+        h
+    }
+
+    #[test]
+    fn host_workspace_overview_collects_all_sections_and_tabs() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![workspace_resource_host("alpha")]);
+        app.cfg.show_ram = true;
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let board = buffer_text(terminal.backend().buffer());
+        assert!(board.contains("Enter workspace"), "{board}");
+
+        press(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Overview);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let overview = buffer_text(terminal.backend().buffer());
+        for needle in [
+            "[overview]",
+            " gpu ",
+            " data ",
+            " net ",
+            " agent ",
+            "node-a",
+            "64c",
+            "load 1.25",
+            "RAM 32/64G 50%",
+            "max free 76G",
+            "1/2 idle",
+            "paths  demo",
+            "/data",
+            "net      proxy",
+            "magpie",
+            "agents",
+        ] {
+            assert!(overview.contains(needle), "missing {needle:?}:\n{overview}");
+        }
+        assert_eq!(overview.matches("local  proxy").count(), 1, "{overview}");
+        assert_eq!(overview.matches("▌ alpha").count(), 1, "{overview}");
+
+        // Overview shortcuts jump directly to the collected sections.
+        press(&mut app, key(KeyCode::Char('g')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Gpu);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let gpu = buffer_text(terminal.backend().buffer());
+        assert!(gpu.contains("[gpu]"), "{gpu}");
+        assert!(gpu.contains("GPU0"), "{gpu}");
+        assert!(gpu.contains("A100 80G"), "{gpu}");
+        assert_eq!(gpu.matches("▌ alpha").count(), 1, "{gpu}");
+        let before = app.sort_free;
+        press(&mut app, key(KeyCode::Char('s')));
+        assert_ne!(app.sort_free, before);
+        let need = app.need_mib;
+        press(&mut app, key(KeyCode::Char('+')));
+        assert_eq!(app.need_mib, need + NEED_STEP_MIB);
+
+        press(&mut app, key(KeyCode::Char('1')));
+        press(&mut app, key(KeyCode::Char('d')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Data);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let data = buffer_text(terminal.backend().buffer());
+        assert!(data.contains("[data]"), "{data}");
+        assert!(data.contains("MOUNT"), "{data}");
+        assert!(data.contains("/data"), "{data}");
+        assert!(data.contains("ext4"), "{data}");
+        assert!(data.contains("100G"), "{data}");
+        assert_eq!(data.matches("▌ alpha").count(), 1, "{data}");
+
+        press(&mut app, key(KeyCode::Char('1')));
+        press(&mut app, key(KeyCode::Char('n')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Net);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let net = buffer_text(terminal.backend().buffer());
+        assert!(net.contains("[net]"), "{net}");
+        assert!(net.contains("CHANNEL"), "{net}");
+        assert!(net.contains("proxy"), "{net}");
+        assert!(net.contains("magpie"), "{net}");
+        assert_eq!(net.matches("▌ alpha").count(), 1, "{net}");
+
+        press(&mut app, key(KeyCode::Char('1')));
+        press(&mut app, key(KeyCode::Char('a')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Agent);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let agent = buffer_text(terminal.backend().buffer());
+        assert!(agent.contains("[agent]"), "{agent}");
+        assert!(agent.contains("[ ] Claude Code"), "{agent}");
+    }
+
+    #[test]
+    fn host_workspace_loading_offline_and_probe_options() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        press(&mut app, key(KeyCode::Enter));
+        let ws = app.workspace.clone().unwrap();
+        let lines = workspace_lines(&app, &ws).0;
+        let body: String = lines
+            .iter()
+            .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>() + "\n")
+            .collect();
+        assert!(body.contains("probing host resources…"), "{body}");
+        assert!(body.contains("magpie"), "{body}");
+        assert!(body.contains("agents"), "{body}");
+
+        // A failed resource probe shows the error while keeping agent facts.
+        app.hosts[0].tried = true;
+        app.hosts[0].online = false;
+        app.hosts[0].error = Some("timed out".into());
+        let lines = workspace_lines(&app, &ws).0;
+        let body: String = lines
+            .iter()
+            .map(|l| l.segs.iter().map(|s| s.text.as_str()).collect::<String>() + "\n")
+            .collect();
+        assert!(body.contains("offline alpha"), "{body}");
+        assert!(body.contains("timed out"), "{body}");
+        assert!(body.contains("agents"), "{body}");
+
+        // Resource probes always ask for GPU, memory, disk and processes even
+        // though the agent view's regular collector is off.
+        app.cfg.procs = true;
+        let opts = workspace_probe_opts(&app);
+        assert!(opts.gpu && opts.mem && opts.procs);
+        app.cfg.procs = false;
+        app.cfg.top = true;
+        assert!(workspace_probe_opts(&app).procs);
+
+        // `r` inside the workspace requests an immediate resource refresh.
+        app.workspace_probe_due = false;
+        press(&mut app, key(KeyCode::Char('r')));
+        assert!(app.workspace_probe_due);
+    }
+
+    #[test]
+    fn host_workspace_tabs_stay_within_narrow_widths() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![workspace_resource_host("alpha")]);
+        press(&mut app, key(KeyCode::Enter));
+        for w in [60usize, 80, 100, 120] {
+            app.width = w;
+            for tab in WorkspaceTab::ALL {
+                app.workspace.as_mut().unwrap().tab = tab;
+                let ws = app.workspace.clone().unwrap();
+                let (lines, _) = workspace_lines(&app, &ws);
+                assert!(!lines.is_empty(), "w={w} tab={:?}", tab);
+                for line in &lines {
+                    let used: usize = line.segs.iter().map(|s| s.width()).sum();
+                    assert!(
+                        used <= w,
+                        "w={w} tab={:?} width={used}: {}",
+                        tab,
+                        line.segs
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<String>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_workspace_net_tab_routes_actions() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![
+            net_host("alpha", proxy::LocalStatus::Missing),
+            net_host("beta", proxy::LocalStatus::Stopped),
+        ];
+        let mut app = net_app(&roles, hosts);
+        app.cfg.view = View::Agent;
+        app.open_workspace(1);
+        press(&mut app, key(KeyCode::Char('4')));
+        assert_eq!(app.workspace.as_ref().unwrap().tab, WorkspaceTab::Net);
+        // Starts on the proxy channel; Down chooses Magpie.
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_channel, 1);
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_channel, 1);
+        press(&mut app, key(KeyCode::Char('i')));
+        let confirm = app.net_confirm.as_ref().expect("magpie plan in workspace");
+        assert_eq!(confirm.idx, 1);
+        assert_eq!(confirm.channel, NetChannel::Magpie);
+        assert_eq!(confirm.action, NetAction::Ensure);
+        assert_eq!(confirm.alias, "beta");
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.net_confirm.is_none());
+
+        // Proxy channel stop also routes to the selected host only.
+        press(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.workspace.as_ref().unwrap().selected_channel, 0);
+        press(&mut app, key(KeyCode::Char('s')));
+        let confirm = app.net_confirm.as_ref().expect("stop refusal plan");
+        assert_eq!(confirm.idx, 1);
+        assert_eq!(confirm.channel, NetChannel::Proxy);
+        app.net_confirm = None;
+
+        // Back on agent tab, keys no longer act on the net selection.
+        press(&mut app, key(KeyCode::Tab));
+        press(&mut app, key(KeyCode::Char('i')));
+        assert!(app.net_confirm.is_none());
+    }
+
+    #[test]
+    fn agent_apply_opens_key_menu_when_needed_and_create_default_flows_to_confirm() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        app.open_workspace(0);
+
+        // Missing provider/key: Apply opens the gateway key menu and does not
+        // arm the job yet.
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.agent_confirm.is_none());
+        assert!(app.pending_agent.is_none());
+        {
+            let menu = app.agent_key_menu.as_ref().expect("key menu");
+            assert!(menu.then_apply);
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert_eq!(menu.selected, 0);
+        }
+        // Simulate the local key-list thread finishing (or failing).
+        app.agent_key_menu.as_mut().unwrap().loading = false;
+        app.agent_key_menu.as_mut().unwrap().keys = vec![GatewayKey {
+            id: "k1".into(),
+            name: "laptop".into(),
+            state: "enabled".into(),
+            masked: "sk-…abcd".into(),
+            access: "full".into(),
+        }];
+        // Default option creates a key named after the SSH alias.
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_key_menu.is_none());
+        let chosen_key = app.agent_key.as_ref().expect("pending key");
+        assert_eq!(chosen_key.label, "new key 'alpha' on this Mac");
+        match &chosen_key.spec {
+            KeySpec::Create { name } => assert_eq!(name, "alpha"),
+            _ => panic!("expected create key"),
+        }
+        let confirm = app.agent_confirm.as_ref().expect("apply confirm");
+        assert_eq!(confirm.idx, 0);
+        assert_eq!(app.agent_confirm.as_ref().unwrap().idx, 0);
+
+        // Esc cancels the confirm but keeps the chosen key for the next Apply.
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.agent_confirm.is_none());
+        assert!(app.agent_key.is_some());
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.agent_key_menu.is_none(), "key already chosen");
+        assert!(app.agent_confirm.is_some());
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_confirm.is_none());
+        let job = app.pending_agent.as_ref().expect("pending apply job");
+        assert_eq!(job.idx, 0);
+        assert_eq!(job.kind, AgentJobKind::Apply);
+    }
+
+    #[test]
+    fn agent_key_menu_custom_name_existing_paste_and_masking() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        app.open_workspace(0);
+
+        // Custom name: prefilled with the alias; invalid names stay in the
+        // editor with an error, Esc returns to the list.
+        press(&mut app, key(KeyCode::Char('k')));
+        assert!(app.agent_key_menu.is_some());
+        assert!(!app.agent_confirm.is_some());
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.selected = 1;
+        }
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::CustomName);
+            assert_eq!(menu.custom_input, "alpha");
+        }
+        // Clear and type an invalid leading-dash name.
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        press(&mut app, ctrl_u);
+        for ch in "-bad".chars() {
+            press(&mut app, key(KeyCode::Char(ch)));
+        }
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::CustomName);
+            assert!(menu.error.is_some());
+            assert!(app.agent_key.is_none());
+        }
+        press(&mut app, key(KeyCode::Esc));
+        assert_eq!(
+            app.agent_key_menu.as_ref().unwrap().stage,
+            KeyMenuStage::List
+        );
+        // Valid custom name.
+        press(&mut app, key(KeyCode::Enter));
+        press(&mut app, ctrl_u);
+        for ch in "team-key".chars() {
+            press(&mut app, key(KeyCode::Char(ch)));
+        }
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_key_menu.is_none());
+        let chosen_key = app.agent_key.as_ref().unwrap();
+        assert_eq!(chosen_key.label, "new key 'team-key' on this Mac");
+        match &chosen_key.spec {
+            KeySpec::Create { name } => assert_eq!(name, "team-key"),
+            _ => panic!("expected custom create"),
+        }
+        assert!(app.agent_confirm.is_none(), "then_apply was false");
+
+        // Existing key: select from the list, then paste the secret (masked
+        // on screen, never stored in the label).
+        app.agent_key = None;
+        press(&mut app, key(KeyCode::Char('k')));
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.keys = vec![
+                GatewayKey {
+                    id: "k1".into(),
+                    name: "laptop".into(),
+                    state: "enabled".into(),
+                    masked: "sk-…abcd".into(),
+                    access: "full".into(),
+                },
+                GatewayKey {
+                    id: "k2".into(),
+                    name: "desk".into(),
+                    state: "disabled".into(),
+                    masked: "sk-…9999".into(),
+                    access: "read-only".into(),
+                },
+            ];
+            menu.selected = 3; // second existing key (2 + 1)
+        }
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::PasteSecret);
+            assert_eq!(menu.existing_label, "existing key 'desk'");
+        }
+        // Empty paste is rejected.
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_key_menu.as_ref().unwrap().error.is_some());
+        let fake_secret = ["test", "paste", "secret"].join("-");
+        for ch in fake_secret.chars() {
+            press(&mut app, key(KeyCode::Char(ch)));
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            !shown.contains(&fake_secret),
+            "secret leaked on screen:\n{shown}"
+        );
+        assert!(!shown.contains("test-paste"), "{shown}");
+        assert!(shown.contains("••••"), "secret should be masked:\n{shown}");
+        assert!(shown.contains("existing key 'desk'"), "{shown}");
+        assert!(shown.contains("Paste it below"), "{shown}");
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_key_menu.is_none());
+        let chosen_key = app.agent_key.as_ref().unwrap();
+        assert_eq!(chosen_key.label, "existing key 'desk'");
+        assert!(!chosen_key.label.contains(&fake_secret));
+        match &chosen_key.spec {
+            KeySpec::Existing { secret } => assert_eq!(secret, &fake_secret),
+            _ => panic!("expected existing key"),
+        }
+        // Esc from paste clears the typed secret and returns to the list.
+        app.agent_key = None;
+        press(&mut app, key(KeyCode::Char('k')));
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.keys.clear();
+            menu.selected = 0;
+        }
+        press(&mut app, key(KeyCode::Enter)); // default alias, then_apply false
+        app.agent_key = None;
+        press(&mut app, key(KeyCode::Char('k')));
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.keys = vec![GatewayKey {
+                id: "k1".into(),
+                name: "laptop".into(),
+                state: "enabled".into(),
+                masked: "sk-…abcd".into(),
+                access: "full".into(),
+            }];
+            menu.selected = 2;
+        }
+        press(&mut app, key(KeyCode::Enter));
+        press(&mut app, key(KeyCode::Char('x')));
+        press(&mut app, key(KeyCode::Esc));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert!(menu.secret_input.is_empty());
+        }
+    }
+
+    #[test]
+    fn agent_model_picker_update_and_tui_confirm_flows() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.open_workspace(0);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+
+        // Model picker: default is option 0; Down reaches mac models; Enter
+        // stores the selected override; reopening starts on the current pick.
+        press(&mut app, key(KeyCode::Char('m')));
+        let picker = app.agent_model_picker.as_ref().expect("model picker");
+        assert_eq!(picker.agent_id, "claude");
+        assert_eq!(picker.selected, 0);
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Down));
+        assert_eq!(app.agent_model_picker.as_ref().unwrap().selected, 2);
+        press(&mut app, key(KeyCode::Up));
+        assert_eq!(app.agent_model_picker.as_ref().unwrap().selected, 1);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("mac/auto/x"), "{shown}");
+        assert!(shown.contains("mac/group/demo"), "{shown}");
+        assert!(shown.contains("current (read-only)  mac/auto/x"), "{shown}");
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_model_picker.is_none());
+        assert_eq!(
+            app.agent_models.get("claude").map(String::as_str),
+            Some("mac/auto/x")
+        );
+        press(&mut app, key(KeyCode::Char('m')));
+        assert_eq!(app.agent_model_picker.as_ref().unwrap().selected, 1);
+        press(&mut app, key(KeyCode::Up));
+        press(&mut app, key(KeyCode::Enter));
+        assert!(
+            !app.agent_models.contains_key("claude"),
+            "default clears override"
+        );
+        // Picker keys never leak to the workspace.
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(app.agent_checked.contains("claude"));
+        assert!(app.workspace.as_ref().is_some());
+
+        // Update confirmation -> pending Update job on Enter, cancel on Esc.
+        press(&mut app, key(KeyCode::Char('u')));
+        assert!(app.agent_update_confirm.is_some());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("update Magpie · alpha"), "{shown}");
+        assert!(
+            shown.contains("no proxy confirmed yet (rechecked before start"),
+            "{shown}"
+        );
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.agent_update_confirm.is_none());
+        press(&mut app, key(KeyCode::Char('u')));
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_update_confirm.is_none());
+        let job = app.pending_agent.as_ref().expect("pending update");
+        assert_eq!(job.idx, 0);
+        assert_eq!(job.kind, AgentJobKind::Update);
+        app.pending_agent = None;
+
+        // TUI: active daemon hands off directly; inactive daemon asks first.
+        press(&mut app, key(KeyCode::Char('t')));
+        let req = app.tui_request.take().expect("tui request");
+        assert_eq!(req.alias, "alpha");
+        assert_eq!(req.program.as_deref(), Some("/home/u/.local/bin/magpie"));
+        assert_eq!(req.proxy_port, None);
+
+        // With a confirmed remote proxy, the TUI handoff carries its port.
+        {
+            let host = &mut app.hosts[0];
+            let st = host.proxy.as_mut().unwrap();
+            st.remote.last = Some(RemoteProbe {
+                ssh_error: None,
+                env_present: true,
+                env_port: Some(7897),
+                listeners: vec![proxy::Listener {
+                    port: 7897,
+                    addr: "127.0.0.1".into(),
+                }],
+                reach: proxy::Reach::Ok {
+                    code: 204,
+                    latency_ms: 5,
+                },
+            });
+        }
+        press(&mut app, key(KeyCode::Char('t')));
+        assert_eq!(app.tui_request.take().unwrap().proxy_port, Some(7897));
+
+        // Inactive daemon: confirm modal first, Esc cancels, Enter hands off.
+        if let Some(p) = app.hosts[0].agent.as_mut().unwrap().last.as_mut() {
+            p.daemon_state = "failed".into();
+            p.daemon_proxy_port = Some(7897);
+        }
+        press(&mut app, key(KeyCode::Char('t')));
+        assert!(app.tui_request.is_none());
+        let c = app.agent_tui_confirm.as_ref().expect("tui confirm");
+        assert_eq!(c.alias, "alpha");
+        assert_eq!(c.proxy_port, Some(7897));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("Run `magpie tui` on alpha"), "{shown}");
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.agent_tui_confirm.is_none());
+        press(&mut app, key(KeyCode::Char('t')));
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_tui_confirm.is_none());
+        let req = app.tui_request.take().expect("confirmed tui request");
+        assert_eq!(req.proxy_port, Some(7897));
+
+        // Not installed: update and TUI explain instead of arming anything.
+        app.hosts[0].agent.as_mut().unwrap().last = Some(missing_provider_probe());
+        app.hosts[0]
+            .agent
+            .as_mut()
+            .unwrap()
+            .last
+            .as_mut()
+            .unwrap()
+            .magpie
+            .installed = false;
+        press(&mut app, key(KeyCode::Char('u')));
+        assert!(app.agent_update_confirm.is_none());
+        assert!(app.notice.as_ref().unwrap().0.contains("not installed"));
+        press(&mut app, key(KeyCode::Char('t')));
+        assert!(app.tui_request.is_none());
+        assert!(app.agent_tui_confirm.is_none());
+        assert!(app.notice.as_ref().unwrap().0.contains("not installed"));
+    }
+
+    #[test]
+    fn agent_busy_locks_keys_and_stale_probes_are_ignored() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(
+            &roles,
+            vec![
+                agent_test_host("alpha", full_agent_probe()),
+                agent_test_host("beta", full_agent_probe()),
+            ],
+        );
+        assert!(!app.modal_locked());
+        app.open_workspace(0);
+        app.agent_checked.insert("claude".into());
+        app.agent_models
+            .insert("claude".into(), "mac/group/demo".into());
+        app.agent_key = Some(PendingKey {
+            label: "new key 'alpha' on this Mac".into(),
+            spec: KeySpec::Create {
+                name: "alpha".into(),
+            },
+        });
+        app.agent_seq = Arc::new(AtomicU64::new(10));
+        app.agent_busy = Some(AgentBusy {
+            idx: 0,
+            alias: "alpha".into(),
+            kind: AgentJobKind::Apply,
+            started: Instant::now(),
+            progress: "working".into(),
+            history: vec!["started".into()],
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(app.modal_locked());
+        // Every key is ignored while busy, including quit and space.
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(!press(&mut app, key(KeyCode::Esc)));
+        assert!(!press(&mut app, key(KeyCode::Char(' '))));
+        assert!(!press(&mut app, key(KeyCode::Char('a'))));
+        assert!(app.agent_confirm.is_none());
+        assert!(app.pending_agent.is_none());
+
+        // Fresh probes are dropped for a busy host and for stale sequences.
+        let mut stale = full_agent_probe();
+        stale.role = Some("stale-role".into());
+        apply_agent_remote(&mut app, 0, 11, stale.clone(), "12:01:00".into());
+        assert_eq!(
+            app.hosts[0]
+                .agent
+                .as_ref()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .role
+                .as_deref(),
+            Some("serve"),
+            "busy host ignores probes"
+        );
+        app.agent_min_seq[1] = 10;
+        apply_agent_remote(&mut app, 1, 9, stale.clone(), "12:01:00".into());
+        assert_eq!(
+            app.hosts[1]
+                .agent
+                .as_ref()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .role
+                .as_deref(),
+            Some("serve"),
+            "stale sequence ignored"
+        );
+        let mut fresh = full_agent_probe();
+        fresh.role = Some("fresh-role".into());
+        apply_agent_remote(&mut app, 1, 11, fresh.clone(), "12:02:00".into());
+        let st = app.hosts[1].agent.as_ref().unwrap();
+        assert_eq!(
+            st.last.as_ref().unwrap().role.as_deref(),
+            Some("fresh-role")
+        );
+        assert_eq!(st.checked_at.as_deref(), Some("12:02:00"));
+        assert!(!st.checking);
+        apply_agent_checking(&mut app, 1, 12, true);
+        assert!(app.hosts[1].agent.as_ref().unwrap().checking);
+        apply_agent_checking(&mut app, 1, 9, false);
+        assert!(
+            app.hosts[1].agent.as_ref().unwrap().checking,
+            "stale checking flag ignored"
+        );
+
+        // Finishing the job cleans transient state, invalidates older probes
+        // and opens the report modal.
+        let report = AgentReport {
+            title: "Apply · alpha".into(),
+            steps: vec![
+                Step {
+                    ok: true,
+                    text: "Magpie daemon already active".into(),
+                },
+                Step {
+                    ok: false,
+                    text: "Provider mac: a gateway key is required".into(),
+                },
+            ],
+            manual: Vec::new(),
+            notes: Vec::new(),
+        };
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Apply,
+            report,
+            None,
+            Some(fresh.clone()),
+            None,
+        );
+        assert!(app.agent_busy.is_none());
+        assert_eq!(app.agent_min_seq[0], 11);
+        assert!(app.agent_key.is_none());
+        assert!(app.agent_checked.is_empty());
+        assert!(app.agent_models.is_empty());
+        assert!(app.notice.as_ref().unwrap().0.contains("1 step(s) failed"));
+        let rep = app.agent_report.as_ref().expect("report modal");
+        assert_eq!(rep.title, "Apply · alpha");
+        // Probe with seq 10 is stale now even though the host is idle.
+        let mut older = full_agent_probe();
+        older.role = Some("old-role".into());
+        apply_agent_remote(&mut app, 0, 10, older, "12:03:00".into());
+        assert_eq!(
+            app.hosts[0]
+                .agent
+                .as_ref()
+                .unwrap()
+                .last
+                .as_ref()
+                .unwrap()
+                .role
+                .as_deref(),
+            Some("fresh-role")
+        );
+        // Report modal consumes q/Enter/Esc without quitting or acting.
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.agent_report.is_none());
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Update,
+            AgentReport {
+                title: "Update Magpie · alpha".into(),
+                steps: Vec::new(),
+                manual: Vec::new(),
+                notes: Vec::new(),
+            },
+            None,
+            None,
+            None,
+        );
+        assert!(!press(&mut app, key(KeyCode::Char('a'))));
+        assert!(app.agent_report.is_some());
+        assert!(app.agent_confirm.is_none());
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.agent_report.is_none());
+        assert!(app.workspace.is_some());
+        // A stale completion for a different kind cannot clear a busy job.
+        app.agent_busy = Some(AgentBusy {
+            idx: 0,
+            alias: "alpha".into(),
+            kind: AgentJobKind::Update,
+            started: Instant::now(),
+            progress: "working".into(),
+            history: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        finish_agent_done(
+            &mut app,
+            0,
+            AgentJobKind::Apply,
+            AgentReport {
+                title: "old".into(),
+                steps: Vec::new(),
+                manual: Vec::new(),
+                notes: Vec::new(),
+            },
+            None,
+            None,
+            None,
+        );
+        assert!(
+            app.agent_busy.is_some(),
+            "mismatched kind must not clear busy"
+        );
+    }
+
+    #[test]
+    fn agent_confirm_modal_shows_route_and_draws_overlays() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.open_workspace(0);
+        app.agent_checked.insert("pi".into());
+        app.agent_models
+            .insert("pi".into(), "mac/group/demo".into());
+        press(&mut app, key(KeyCode::Char('a')));
+        let confirm = app.agent_confirm.as_ref().expect("confirm");
+        assert_eq!(confirm.idx, 0);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("Apply"), "{shown}");
+        assert!(
+            shown.contains("keep the existing remote gateway key"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("no proxy confirmed yet (rechecked before start"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Pi") && shown.contains("mac/group/demo"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Claude Code →"), "{shown}");
+        assert!(!shown.contains("Claude Code:"), "{shown}");
+        press(&mut app, key(KeyCode::Esc));
+
+        app.agent_busy = Some(AgentBusy {
+            idx: 0,
+            alias: "alpha".into(),
+            kind: AgentJobKind::Apply,
+            started: Instant::now(),
+            progress: "Applying agent configuration".into(),
+            history: vec![
+                "Ensuring Magpie tunnel".into(),
+                "Reading remote agent state".into(),
+            ],
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("apply  alpha"), "{shown}");
+        assert!(shown.contains("Applying agent configuration"), "{shown}");
+        assert!(shown.contains("keys are locked"), "{shown}");
+        assert!(shown.contains("secrets stay in the worker only"), "{shown}");
+    }
+
+    #[test]
+    fn net_draw_names_channel_in_magpie_confirm_and_busy() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let hosts = vec![net_host("alpha", proxy::LocalStatus::Missing)];
+        let mut app = net_app(&roles, hosts);
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        // Row 1 is alpha's magpie row.
+        press(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.net_selected, 1);
+        press(&mut app, key(KeyCode::Char('i')));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("magpie · Install and enable Magpie tunnel"),
+            "{text}"
+        );
+        assert!(text.contains(":34250"), "{text}");
+        assert!(
+            text.contains("never modified by this action") || text.contains("remote Magpie"),
+            "{text}"
+        );
+
+        app.net_confirm = None;
+        app.net_busy = Some(NetBusy {
+            idx: 0,
+            channel: NetChannel::Magpie,
+            alias: "alpha".into(),
+            action: NetAction::Ensure,
+            started: Instant::now(),
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("magpie operation"), "{text}");
+        assert!(text.contains("install/repair"), "{text}");
+    }
+
+    #[test]
+    fn agent_key_menu_default_name_collision_is_blocked_but_lists_existing_keys() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Char('k')));
+        {
+            let menu = app.agent_key_menu.as_mut().unwrap();
+            menu.loading = false;
+            menu.keys = vec![GatewayKey {
+                id: "k1".into(),
+                name: "alpha".into(),
+                state: "enabled".into(),
+                masked: "sk-…abcd".into(),
+                access: "full".into(),
+            }];
+            menu.selected = 0;
+        }
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::List);
+            assert!(
+                app.agent_key.is_none(),
+                "must not ask to create a duplicate"
+            );
+            let err = menu.error.as_deref().unwrap();
+            assert!(
+                err.contains("gateway key 'alpha' already exists on this Mac"),
+                "{err}"
+            );
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            shown.contains("'alpha' already exists on this Mac"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("alpha  ·  id k1  ·  enabled"),
+            "existing keys remain visible: {shown}"
+        );
+        // Choosing the existing key below proceeds to the secret prompt.
+        app.agent_key_menu.as_mut().unwrap().selected = 2;
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::PasteSecret);
+            assert_eq!(menu.existing_label, "existing key 'alpha'");
+        }
+        // A custom name is still available for someone who wants a new key.
+        press(&mut app, key(KeyCode::Esc));
+        app.agent_key_menu.as_mut().unwrap().selected = 1;
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let menu = app.agent_key_menu.as_ref().unwrap();
+            assert_eq!(menu.stage, KeyMenuStage::CustomName);
+            assert_eq!(menu.custom_input, "alpha");
+        }
+    }
+
+    #[test]
+    fn ctrl_c_while_agent_busy_requests_cancel_without_quitting() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut app = agent_app(
+            &roles,
+            vec![agent_test_host("alpha", missing_provider_probe())],
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.agent_busy = Some(AgentBusy {
+            idx: 0,
+            alias: "alpha".into(),
+            kind: AgentJobKind::Apply,
+            started: Instant::now(),
+            progress: "Applying agent configuration".into(),
+            history: vec!["Ensuring Magpie tunnel".into()],
+            cancel: cancel.clone(),
+        });
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!press(&mut app, ctrl_c), "Ctrl-C must not quit mid-job");
+        assert!(cancel.load(Ordering::Relaxed));
+        let busy = app.agent_busy.as_ref().unwrap();
+        assert!(busy.progress.contains("cancelling"), "{}", busy.progress);
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(!press(&mut app, ctrl_c));
+        assert!(app.agent_busy.is_some());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("cancelling"), "{shown}");
+        assert!(
+            shown.contains("Ctrl-C stops the local SSH client"),
+            "{shown}"
+        );
+        assert!(shown.contains("secrets stay in the worker only"), "{shown}");
+    }
+    fn harness_probe_configured() -> harness_proxy::HarnessProxyProbe {
+        use harness_proxy::{AgyWrapperState, HarnessProxyProbe, NO_PROXY_CANON};
+        let url = "http://127.0.0.1:27890";
+        let mut env = HashMap::new();
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            env.insert(k.to_string(), url.to_string());
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            env.insert(k.to_string(), NO_PROXY_CANON.to_string());
+        }
+        HarnessProxyProbe {
+            ssh_error: None,
+            proxy_env_present: true,
+            proxy_env_port: Some(27890),
+            codex_file: true,
+            codex_home_custom: false,
+            codex_http: Some(url.into()),
+            codex_https: Some(url.into()),
+            codex_no: Some(NO_PROXY_CANON.into()),
+            codex_daemon_active: true,
+            codex_bin: true,
+            agy_wrapper: AgyWrapperState::Complete,
+            agy_wrapper_valid: true,
+            agy_conflict: None,
+            agy_bin: true,
+            claude_file: true,
+            claude_error: None,
+            claude_env: env,
+            claude_bin: true,
+        }
+    }
+
+    #[test]
+    fn harness_proxy_panel_is_agent_tab_only_defaults_set_and_green_when_configured() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        // Keep the panel's background probe harmless if a test opens it.
+        app.opts.ssh = "true".into();
+
+        // `p` is not bound on the board or the overview; it only opens from
+        // the workspace Agent tab.
+        press(&mut app, key(KeyCode::Char('p')));
+        assert!(app.harness_proxy_panel.is_none());
+        press(&mut app, key(KeyCode::Enter));
+        press(&mut app, key(KeyCode::Char('p')));
+        assert!(app.harness_proxy_panel.is_none());
+        press(&mut app, key(KeyCode::Char('a')));
+        press(&mut app, key(KeyCode::Char('p')));
+        {
+            let panel = app.harness_proxy_panel.as_ref().expect("panel");
+            assert_eq!(panel.idx, 0);
+            assert_eq!(panel.alias, "alpha");
+            assert!(panel.loading);
+            assert!(panel.probe.is_none());
+            assert_eq!(panel.selected, 0);
+            assert!(panel.set.contains("codex"));
+            assert!(panel.set.contains("agy"));
+            assert!(!panel.set.contains("claude"));
+            assert!(panel.remove.is_empty());
+            assert!(panel.request_seq > 0);
+        }
+        assert!(app.modal_locked());
+        assert!(!press(&mut app, key(KeyCode::Char('q'))));
+        assert!(app.workspace.is_some());
+
+        let seq = app.harness_proxy_panel.as_ref().unwrap().request_seq;
+        let probe = harness_probe_configured();
+        // A stale probe result must not overwrite the panel.
+        let mut stale = probe.clone();
+        stale.proxy_env_port = Some(1111);
+        apply_harness_proxy_probe(&mut app, 0, seq.wrapping_sub(1), stale);
+        assert!(app.harness_proxy_panel.as_ref().unwrap().probe.is_none());
+        apply_harness_proxy_probe(&mut app, 0, seq, probe.clone());
+        {
+            let panel = app.harness_proxy_panel.as_ref().unwrap();
+            assert!(!panel.loading);
+            assert_eq!(panel.probe.as_ref(), Some(&probe));
+        }
+        for id in harness_proxy::IDS {
+            let st = harness_proxy::row_state(id, &probe, Some(27890), None);
+            assert_eq!(st, harness_proxy::ProxyRowState::Configured, "{id}");
+            let (_, tone, _) = harness_state_visual(&st);
+            assert_eq!(tone, Tone::Green, "{id} configured must be green");
+        }
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(130, 42)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("harness proxy · alpha"), "{shown}");
+        assert!(shown.contains("http://127.0.0.1:27890"), "{shown}");
+        assert!(shown.contains("remote ~/.config/proxy.env"), "{shown}");
+        assert!(shown.contains("Claude Code"), "{shown}");
+        assert!(shown.contains("configured"), "{shown}");
+        assert!(shown.contains("[x] set"), "{shown}");
+
+        // Moving to agy and pressing x switches it from set to remove.
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char('x')));
+        {
+            let panel = app.harness_proxy_panel.as_ref().unwrap();
+            assert!(!panel.set.contains("agy"));
+            assert!(panel.remove.contains("agy"));
+            assert!(panel.set.contains("codex"));
+        }
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let c = app.harness_proxy_confirm.as_ref().expect("confirm");
+            assert_eq!(c.set, vec!["codex"]);
+            assert_eq!(c.remove, vec!["agy"]);
+            assert_eq!(c.port, Some(27890));
+            assert_eq!(c.port_source, "remote ~/.config/proxy.env");
+            assert!(c.restart_codex_daemon);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let confirm = buffer_text(terminal.backend().buffer());
+        assert!(confirm.contains("configure / update"), "{confirm}");
+        assert!(confirm.contains("HTTP_PROXY"), "{confirm}");
+        assert!(confirm.contains("http://127.0.0.1:27890"), "{confirm}");
+        assert!(confirm.contains("remove / revert"), "{confirm}");
+        assert!(confirm.contains("~/.bashrc"), "{confirm}");
+        assert!(
+            confirm.contains("no tunnel health/reachability check before writing"),
+            "{confirm}"
+        );
+        assert!(
+            confirm.contains("codex app-server daemon restart"),
+            "{confirm}"
+        );
+        assert!(confirm.contains(".bak-rs-"), "{confirm}");
+
+        // Esc returns to the panel with selections intact.
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.harness_proxy_confirm.is_none());
+        assert!(app.harness_proxy_panel.is_some());
+        press(&mut app, key(KeyCode::Enter));
+        press(&mut app, key(KeyCode::Enter));
+        let job = app.pending_agent.as_ref().expect("pending harness job");
+        assert_eq!(job.kind, AgentJobKind::HarnessProxy);
+        let h = job.harness.as_ref().expect("harness payload");
+        assert_eq!(h.set, vec!["codex"]);
+        assert_eq!(h.remove, vec!["agy"]);
+        assert_eq!(h.port, Some(27890));
+        assert!(h.restart_codex_daemon);
+
+        // Esc closes the panel and unlocks the workspace.
+        press(&mut app, key(KeyCode::Esc));
+        assert!(app.harness_proxy_panel.is_none());
+        assert!(!app.modal_locked());
+    }
+
+    #[test]
+    fn harness_proxy_panel_removal_needs_no_port_and_set_requires_a_port() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.opts.ssh = "true".into();
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Char('p')));
+        let seq = app.harness_proxy_panel.as_ref().unwrap().request_seq;
+        let mut probe = harness_probe_configured();
+        probe.proxy_env_present = false;
+        probe.proxy_env_port = None;
+        probe.codex_daemon_active = false;
+        apply_harness_proxy_probe(&mut app, 0, seq, probe);
+
+        // Default set (Codex/agy) with no port is stopped before confirm.
+        press(&mut app, key(KeyCode::Enter));
+        assert!(app.harness_proxy_confirm.is_none());
+        assert!(app
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("no configured remote proxy port"));
+
+        // Turn off the default set boxes and pick Codex for removal only.
+        press(&mut app, key(KeyCode::Char(' ')));
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char(' ')));
+        press(&mut app, key(KeyCode::Up));
+        press(&mut app, key(KeyCode::Char('x')));
+        press(&mut app, key(KeyCode::Enter));
+        {
+            let c = app.harness_proxy_confirm.as_ref().expect("removal confirm");
+            assert!(c.set.is_empty());
+            assert_eq!(c.remove, vec!["codex"]);
+            assert_eq!(c.port, None);
+            assert_eq!(c.port_source, "none");
+            assert!(!c.restart_codex_daemon);
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(130, 42)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("none needed for removal"), "{shown}");
+        assert!(shown.contains("remove / revert"), "{shown}");
+        assert!(shown.contains("drop the managed marker block"), "{shown}");
+        assert!(
+            shown.contains("no active Codex app-server daemon detected"),
+            "{shown}"
+        );
+        press(&mut app, key(KeyCode::Enter));
+        let h = app
+            .pending_agent
+            .as_ref()
+            .and_then(|j| j.harness.as_ref())
+            .expect("removal job");
+        assert!(h.set.is_empty());
+        assert_eq!(h.remove, vec!["codex"]);
+        assert_eq!(h.port, None);
+    }
+
+    #[test]
+    fn harness_proxy_panel_uses_local_tunnel_port_fallback_without_health_gate() {
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        // A stopped local LaunchAgent still has a configured forward port; it
+        // is a valid fallback and reachability is not consulted.
+        let host = agent_test_host("alpha", full_agent_probe());
+        let mut app = agent_app(&roles, vec![host]);
+        app.hosts[0].proxy = Some(ProxyState::new(net_local(
+            "alpha",
+            proxy::LocalStatus::Stopped,
+        )));
+        app.opts.ssh = "true".into();
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Char('p')));
+        let seq = app.harness_proxy_panel.as_ref().unwrap().request_seq;
+        let mut probe = harness_probe_configured();
+        probe.proxy_env_present = false;
+        probe.proxy_env_port = None;
+        probe.codex_daemon_active = false;
+        apply_harness_proxy_probe(&mut app, 0, seq, probe);
+        press(&mut app, key(KeyCode::Enter));
+        let c = app.harness_proxy_confirm.as_ref().expect("confirm");
+        assert_eq!(c.port, Some(27890));
+        assert_eq!(c.port_source, "local tunnel LaunchAgent fallback");
+        assert!(!c.restart_codex_daemon);
+    }
+
+    #[test]
+    fn apply_confirm_offers_proxy_for_newly_installed_agents_and_p_toggles() {
+        use ratatui::backend::TestBackend;
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut probe = full_agent_probe();
+        probe
+            .agents
+            .iter_mut()
+            .find(|r| r.id == "codex")
+            .unwrap()
+            .installed = false;
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", probe)]);
+        app.open_workspace(0);
+        // Core row order is claude, pi, codex, agy.
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char(' ')));
+        assert!(app.agent_checked.contains("codex"));
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.agent_confirm.as_ref().is_some_and(|c| c.install_proxy));
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 44)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            shown.contains("harness proxy for newly installed agents"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("[x] also configure harness proxy after install: Codex"),
+            "{shown}"
+        );
+        assert!(shown.contains("p toggle"), "{shown}");
+        assert!(shown.contains("7. after successful install"), "{shown}");
+
+        press(&mut app, key(KeyCode::Char('p')));
+        assert!(app.agent_confirm.as_ref().is_some_and(|c| !c.install_proxy));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            shown.contains("[ ] also configure harness proxy after install: Codex"),
+            "{shown}"
+        );
+        assert!(!shown.contains("7. after successful install"), "{shown}");
+
+        press(&mut app, key(KeyCode::Char('p')));
+        press(&mut app, key(KeyCode::Enter));
+        let job = app.pending_agent.as_ref().expect("pending apply");
+        assert_eq!(job.kind, AgentJobKind::Apply);
+        assert!(job.install_proxy);
+        assert!(job.harness.is_none());
+
+        // Already-installed agents have no install-time proxy prompt.
+        let roles = Roles::load(Path::new("/nonexistent-roles"));
+        let mut app = agent_app(&roles, vec![agent_test_host("alpha", full_agent_probe())]);
+        app.open_workspace(0);
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Down));
+        press(&mut app, key(KeyCode::Char(' ')));
+        press(&mut app, key(KeyCode::Char('a')));
+        assert!(app.agent_confirm.is_some());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 44)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(
+            !shown.contains("harness proxy for newly installed agents"),
+            "{shown}"
+        );
+        assert!(shown.contains("Enter apply  ·  Esc cancel"), "{shown}");
     }
 }

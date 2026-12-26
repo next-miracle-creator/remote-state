@@ -1,8 +1,9 @@
 # Contributing
 
 Thanks for improving `remote-state`. The tool is intentionally small: a
-single binary, no agent, no daemon, no private host list, and read-only remote
-commands. Changes that keep that shape are easiest to accept.
+single binary, no agent, no daemon, no private host list, read-only by default
+and guarded writes only through explicit interactive confirmation. Changes
+that keep that shape are easiest to accept.
 
 ## Development
 
@@ -12,7 +13,7 @@ TUI checks. Remote hosts are optional; the CLI test suite uses a fake `ssh`.
 ```sh
 make check     # fmt --check, tests (unit + CLI), clippy -D warnings
 make build
-make install   # ~/.local/bin plus gpu-state/data-state/free-state symlinks
+make install   # ~/.local/bin plus gpu-state/data-state/free-state/net-state/agent-state symlinks
 ```
 
 Run `cargo fmt` before sending a patch. CI runs the same commands on Linux and
@@ -46,12 +47,14 @@ requests as well as code.
 ## Scope
 
 In scope: new read-only facts the probe can collect in one round trip, better
-availability ranking, layout/width handling, machine-readable output, and
-portability of the local binary.
+availability ranking, layout/width handling, machine-readable output,
+portability of the local binary, and guarded interactive actions that require
+explicit confirmation and never use `sudo`.
 
-Out of scope: agents installed on remote hosts, a bespoke config file for host
-membership, remote writes or job submission, user/container attribution,
-quota enforcement, `du` scans, and long-term metric storage.
+Out of scope: background agents or daemons installed on remote hosts, a
+bespoke config file for host membership, unconfirmed or automatic remote
+writes, job submission or scheduling, quota enforcement, `du` scans, and
+long-term metric storage.
 
 ## Security
 

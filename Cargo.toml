@@ -1,15 +1,14 @@
 [package]
 name = "remote-state"
-version = "2.8.0"
+version = "2.9.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Read-only, agentless GPU and storage overview for every host in ssh_config"
+description = "Read-only-by-default GPU, storage, network and agent overview for every host in ssh_config"
 license = "MIT"
 readme = "README.md"
 keywords = ["gpu", "ssh", "monitoring", "tui", "cluster"]
 categories = ["command-line-utilities", "system"]
-# Set this to the public repository URL before publishing a release.
-# repository = "https://github.com/OWNER/remote-state"
+repository = "https://github.com/next-miracle-creator/remote-state"
 
 [dependencies]
 ratatui = "0.29"

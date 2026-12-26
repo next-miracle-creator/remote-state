@@ -5,14 +5,18 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cli::Config;
+use crate::magpie::{MagpieProbe, MagpieSettings, MagpieState, ProviderCheck};
 use crate::model::{
-    dedup_fs, fit, fit_groups, gpu_avail_mib, gpu_fits, gpu_free_mib, group_fits, group_ready,
-    headroom, host_visible, human_kb, mib_g, need_label, pad, pct_of, role_agg, short_dt,
-    short_model, size_mib, sorted_gpus, total_plan, Fs, Gpu, Headroom, Host, HpcData, HpcWindow,
-    Need, Role, Roles, TotalPlan,
+    dedup_fs, fit, fit_groups, gpu_fits, gpu_free_mib, group_ready, headroom, host_visible,
+    human_kb, mib_g, need_label, pad, pct_of, role_agg, short_model, size_mib, sorted_gpus,
+    total_plan, Fs, Gpu, Headroom, Host, Need, Role, Roles, TotalPlan,
+};
+use crate::net::NetChannel;
+use crate::proxy::{
+    ForwardState, Health, Listener, LocalService, LocalStatus, ProxySettings, ProxyState, Reach,
 };
 
 /// Stable identity of a physical card across refreshes.
@@ -65,6 +69,9 @@ pub struct StyledLine {
     pub highlight: bool,
     /// Set on offline-host lines, which the clipboard copy leaves out.
     pub offline: bool,
+    /// Alias of the host whose heading this line is, used to highlight the
+    /// host selected in the `all`/`gpu` watch lists.
+    pub host_marker: Option<String>,
 }
 
 impl StyledLine {
@@ -73,6 +80,7 @@ impl StyledLine {
             segs: Vec::new(),
             highlight: false,
             offline: false,
+            host_marker: None,
         }
     }
     pub fn push(&mut self, s: Seg) {
@@ -169,6 +177,24 @@ fn disk_segs(h: &Host, roles: &Roles) -> Vec<Seg> {
 /// Host line: identity, load, GPU availability and (when `disk`) disk totals.
 /// If the disk totals would push the line past the terminal width, they move
 /// to their own indented line instead of being clipped.
+fn proxy_tone(h: Health) -> Tone {
+    match h {
+        Health::Ok => Tone::Green,
+        Health::Fail => Tone::Red,
+        Health::Warn => Tone::Yellow,
+        Health::Unchecked | Health::Stopped | Health::Missing => Tone::Dim,
+    }
+}
+
+fn forward_tone(state: ForwardState) -> Tone {
+    match state {
+        ForwardState::Normal => Tone::Green,
+        ForwardState::Warning => Tone::Yellow,
+        ForwardState::Abnormal => Tone::Red,
+        ForwardState::Checking | ForwardState::None => Tone::Dim,
+    }
+}
+
 fn host_heading(
     h: &Host,
     cfg: &Config,
@@ -185,6 +211,7 @@ fn host_heading(
     // scrolling; it occupies the same two columns as the card indent.
     title.push(Seg::new("▌ ", Tone::Accent));
     title.push(Seg::new(h.label(), Tone::Bold));
+    title.host_marker = Some(h.alias.clone());
 
     if h.gpus.is_empty() {
         title.push(Seg::new("  no NVIDIA GPU", Tone::Dim));
@@ -207,7 +234,7 @@ fn host_heading(
             .iter()
             .filter(|g| headroom(g) == Headroom::Idle && !nearly_full(g))
             .count();
-        let max_free = h.gpus.iter().filter_map(gpu_avail_mib).max();
+        let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
         // The availability answer sits immediately after the alias, before
         // machine metadata: "which host has room?" is the primary question.
         // Only the idle tally takes status colour; the numbers remain the
@@ -278,9 +305,7 @@ fn host_heading(
                 .gpus
                 .iter()
                 .filter(|g| {
-                    !g.shared
-                        && g.mem_total > 0
-                        && gpu_avail_mib(g).unwrap_or(0) >= cfg.min_free_mib
+                    !g.shared && g.mem_total > 0 && gpu_free_mib(g).unwrap_or(0) >= cfg.min_free_mib
                 })
                 .count();
             ann.push(Seg::new(
@@ -313,6 +338,18 @@ fn host_heading(
             }
         }
     }
+    // Compact proxy answer sits after the GPU answer/fit and before machine
+    // metadata: only whether forwarding is normal, not why. Full detail is
+    if let Some(p) = &h.proxy {
+        let state = p.forward_state(&cfg.local.proxy);
+        ann.push(Seg::new(" · proxy ", Tone::Dim));
+        ann.push(Seg::new(state.glyph(), forward_tone(state)));
+    }
+    if let Some(m) = &h.magpie {
+        let state = m.forward_state(&cfg.local.magpie, &h.alias);
+        ann.push(Seg::new(" · magpie ", Tone::Dim));
+        ann.push(Seg::new(state.glyph(), forward_tone(state)));
+    }
     // PERIPHERAL: machine identity and load. These explain the answer but do
     // not answer it, so they follow the GPU summary, stay dim, and join the
     // wrapped annotation stream instead of pushing the host line past the
@@ -343,7 +380,8 @@ fn host_heading(
     // mode, where samples have a cadence.
     if cfg.watch {
         if let Some(at) = h.sampled_at {
-            let grace = Duration::from_secs(cfg.interval.saturating_mul(3).clamp(10, 300));
+            let grace =
+                Duration::from_secs(cfg.probe_interval_secs().saturating_mul(3).clamp(10, 300));
             if at.elapsed() > grace {
                 ann.push(Seg::new(
                     format!(" · stale {}s", at.elapsed().as_secs()),
@@ -421,10 +459,9 @@ struct CardCols {
     compact: bool,
     bar_w: usize,
     model_w: usize,
-    book: bool,
 }
 
-fn card_cols(width: usize, book: bool) -> CardCols {
+fn card_cols(width: usize) -> CardCols {
     let wide = width >= 92;
     let bar_w = if width < 78 {
         6
@@ -434,9 +471,9 @@ fn card_cols(width: usize, book: bool) -> CardCols {
         10
     };
     let fixed = if wide {
-        // indent + GPU cell + model gap + FREE + optional BOOK + two
-        // bar/percent groups + TEMP/PWR
-        44 + bar_w * 2 + if book { 8 } else { 0 }
+        // indent + GPU cell + model gap + FREE + two bar/percent groups
+        // + TEMP/PWR
+        44 + bar_w * 2
     } else {
         50 + bar_w * 2
     };
@@ -445,7 +482,6 @@ fn card_cols(width: usize, book: bool) -> CardCols {
         compact: width < 70,
         bar_w,
         model_w: width.saturating_sub(fixed).clamp(8, 20),
-        book: book && wide,
     }
 }
 
@@ -488,21 +524,18 @@ fn temp_tone(t: i64) -> Tone {
 
 /// Header for the per-host card table. Only printed where `card_line` uses the
 /// wide, label-free layout; narrow terminals keep the old inline labels.
-fn card_header(width: usize, book: bool) -> StyledLine {
-    let c = card_cols(width, book);
+fn card_header(width: usize) -> StyledLine {
+    let c = card_cols(width);
     let mut l = StyledLine::new();
     l.push(Seg::new(format!("  {:<5} ", "GPU"), Tone::Accent));
     l.push(Seg::new(
         format!("{:<w$} ", "MODEL", w = c.model_w),
         Tone::Accent,
     ));
-    // Capacity first: FREE (and BOOK where it differs) is the answer to
-    // "can this card take my job?", so it sits next to the card identity.
-    // Utilization, memory pressure and thermal data follow as context.
+    // Capacity first: FREE is the answer to "can this card take my job?",
+    // so it sits next to the card identity. Utilization, memory pressure and
+    // thermal data follow as context.
     l.push(Seg::new(format!("{:>9}  ", "FREE"), Tone::Accent));
-    if c.book {
-        l.push(Seg::new(format!("  {:>4}  ", "BOOK"), Tone::Accent));
-    }
     l.push(Seg::new(
         format!("{:<w$}", "UTIL", w = c.bar_w + 7),
         Tone::Accent,
@@ -518,17 +551,14 @@ fn card_header(width: usize, book: bool) -> StyledLine {
 
 /// One full row per card: utilization and VRAM bars plus the remaining VRAM.
 /// Every card gets its own row so mixed servers are not reduced to one peak.
-fn card_line(g: &Gpu, width: usize, book: bool) -> StyledLine {
-    let c = card_cols(width, book);
+fn card_line(g: &Gpu, width: usize) -> StyledLine {
+    let c = card_cols(width);
     let mem_pct = if g.mem_total > 0 {
         pct_of(g.mem_used.max(0), g.mem_total)
     } else {
         -1
     };
     let free = (g.mem_total - g.mem_used.max(0)).max(0);
-    // Narrow rows have no BOOK column, so show usable VRAM directly instead of
-    // a hardware-free figure that a reservation may not actually allow.
-    let usable_free = gpu_avail_mib(g).unwrap_or(free);
 
     let mut l = StyledLine::new();
     l.push_raw(format!("  GPU{:<2} ", g.index));
@@ -536,33 +566,14 @@ fn card_line(g: &Gpu, width: usize, book: bool) -> StyledLine {
     l.push_raw(" ");
 
     if c.wide {
-        // PRIMARY: usable capacity. It is the only bold figure in the row, and
-        // it yields that weight to BOOK when a reservation makes the hardware
-        // free figure misleading.
+        // PRIMARY: free capacity. It is the only bold figure in the row.
         let free_text = if g.mem_total > 0 {
             format!("{}/{}", mib_g(free), mib_g(g.mem_total))
         } else {
             "—".into()
         };
-        let shown = gpu_avail_mib(g).filter(|b| *b != free);
-        let free_tone = if c.book && shown.is_some() {
-            Tone::Plain
-        } else {
-            Tone::Bold
-        };
-        l.push(Seg::new(right(&free_text, 9), free_tone));
+        l.push(Seg::new(right(&free_text, 9), Tone::Bold));
         l.push_raw("  ");
-        if c.book {
-            // Same usable figure the fit logic uses: bookable capacity capped
-            // by what is physically free. Blank when it equals FREE.
-            match shown {
-                Some(b) => l.push(Seg::new(
-                    format!("  {:>4}  ", gb_label(b)),
-                    if b > 0 { Tone::Green } else { Tone::Yellow },
-                )),
-                None => l.push_raw("        "),
-            }
-        }
 
         // CONTEXT: activity. Dim labels and status colour make the bars quick
         // to compare without competing with the capacity number.
@@ -639,7 +650,7 @@ fn card_line(g: &Gpu, width: usize, book: bool) -> StyledLine {
     } else if g.mem_total > 0 {
         push_bar(&mut l, mem_pct, c.bar_w, mem_tone(mem_pct));
         l.push_raw(" ");
-        let value = format!("{}/{}", mib_g(usable_free), mib_g(g.mem_total));
+        let value = format!("{}/{}", mib_g(free), mib_g(g.mem_total));
         l.push(Seg::new("free ", Tone::Dim));
         l.push(Seg::new(value.clone(), Tone::Bold));
         l.push_raw(" ".repeat(13usize.saturating_sub(5 + value.width())));
@@ -672,7 +683,7 @@ fn card_line(g: &Gpu, width: usize, book: bool) -> StyledLine {
 }
 
 /// The process owner is secondary information: keep the category word dim and
-/// the name at body weight. Bold is reserved for the card's primary capacity
+/// the name at body weight. Bold is used for the card's primary capacity
 /// figure, so a container name cannot outrank the answer ("can this card take
 /// my job?").
 fn push_owner(l: &mut StyledLine, owner: &str) {
@@ -696,14 +707,21 @@ fn push_owner(l: &mut StyledLine, owner: &str) {
 /// A selected/stable card gets a shape cue as well as the background fill, so
 /// the row is identifiable without relying on colour. The marker replaces the
 /// existing two-column indent, keeping every column aligned.
-fn set_highlight(l: &mut StyledLine, on: bool) {
+pub(crate) fn set_highlight(l: &mut StyledLine, on: bool) {
     l.highlight = on;
     if !on {
         return;
     }
-    if l.segs.first().is_some_and(|s| s.text.starts_with("  ")) {
+    let prefix = if l.segs.first().is_some_and(|s| s.text.starts_with("  ")) {
+        Some(2)
+    } else if l.segs.first().is_some_and(|s| s.text.starts_with("▌ ")) {
+        Some("▌ ".len())
+    } else {
+        None
+    };
+    if let Some(n) = prefix {
         if let Some(first) = l.segs.first_mut() {
-            first.text.drain(..2);
+            first.text.drain(..n);
         }
         l.segs.retain(|s| !s.text.is_empty());
         l.segs.insert(0, Seg::new("▸ ", Tone::Accent));
@@ -818,10 +836,10 @@ fn fit_card_line(
         -1
     };
     // The free/fit views answer "can this card take a job", so they show the
-    // same figure they rank by: bookable VRAM on a reservation backend,
+    // same figure they rank by: available VRAM,
     // hardware-free VRAM everywhere else.
     let hw_free = (g.mem_total - g.mem_used.max(0)).max(0);
-    let free = gpu_avail_mib(g).unwrap_or(hw_free);
+    let free = gpu_free_mib(g).unwrap_or(hw_free);
 
     let mut l = StyledLine::new();
     l.push_raw("  ");
@@ -1009,7 +1027,7 @@ fn build_free_ranking(
                     continue;
                 }
             }
-            let free = gpu_avail_mib(g).unwrap_or(0);
+            let free = gpu_free_mib(g).unwrap_or(0);
             if free >= min {
                 rows.push((hi, h, g, free));
             }
@@ -1043,7 +1061,7 @@ fn build_free_ranking(
                     !g.shared
                         && g.mem_total > 0
                         && cfg.max_util.is_none_or(|mu| g.util >= 0 && g.util <= mu)
-                        && gpu_avail_mib(g).unwrap_or(0) >= min
+                        && gpu_free_mib(g).unwrap_or(0) >= min
                 })
         })
         .count();
@@ -1486,1165 +1504,6 @@ pub fn build_free(
     lines
 }
 
-/// Detailed reservation analysis for hosts with an `hpc`-style backend.
-///
-/// The central point: on such a host hardware-free VRAM is not bookable VRAM.
-/// A card can look empty while `available_gb` is 0 because somebody already
-/// holds a reservation. Every number here comes from the read-only query
-/// interface; the suggested `hpc reserve` lines are printed, never executed.
-pub fn build_reserve(
-    hosts: &[Host],
-    cfg: &Config,
-    roles: &Roles,
-    width: usize,
-    stable: &HashSet<CardKey>,
-    total_mib: i64,
-) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    let mut any_backend = false;
-    for h in ordered(hosts, cfg) {
-        if !h.online {
-            lines.push(offline_line(h, width));
-            continue;
-        }
-        lines.extend(host_heading(h, cfg, roles, false, width, total_mib));
-        match &h.hpc {
-            Some(hpc) => {
-                any_backend = true;
-                lines.extend(reserve_body(h, hpc, cfg, width, stable, total_mib));
-            }
-            None => lines.push(seg_line(
-                "  reservation  backend did not answer (hpc missing or the query failed)",
-                Tone::Yellow,
-            )),
-        }
-        lines.push(StyledLine::new());
-    }
-    if !any_backend {
-        let configured: Vec<&str> = cfg
-            .local
-            .reservations
-            .iter()
-            .map(|r| r.host.as_str())
-            .filter(|a| {
-                hosts.iter().any(|h| {
-                    h.alias.eq_ignore_ascii_case(a) && host_visible(h, &cfg.filter, &cfg.exclude)
-                })
-            })
-            .collect();
-        if configured.is_empty() {
-            lines.push(seg_line(
-                "no visible host has a reservation backend; add a line like\n\
-                 `reservation <alias> hpc window=+1h/4h` to ~/.config/remote-state/config",
-                Tone::Dim,
-            ));
-        } else {
-            lines.push(seg_line(
-                &format!(
-                    "no backend data yet for {}; the host is offline or the probe failed \
-                     (retry, or add --all to see unreachable hosts)",
-                    configured.join(", ")
-                ),
-                Tone::Yellow,
-            ));
-        }
-    }
-    lines
-}
-
-/// One future window evaluated for the planning view.
-struct WhenEval {
-    fits: bool,
-    detail: String,
-    /// Card index and the MiB this plan would give it. Empty when the window
-    /// cannot take the job.
-    picked: Vec<(i64, i64)>,
-    /// Synthetic cards for this window, so command suggestions can reuse the
-    /// reservation-size helpers.
-    gpus: Vec<Gpu>,
-}
-
-/// Turn one `hpc avail` window into cards whose `bookable_mib` is the legally
-/// usable figure: zero below the reservation floor, capped at the ceiling.
-/// Utilization is unknown in the future, so it is reported as idle rather than
-/// excluding the card.
-fn window_gpus(h: &Host, hpc: &HpcData, w: &HpcWindow) -> Vec<Gpu> {
-    w.gpus
-        .iter()
-        .map(|wg| {
-            let src = h.gpus.iter().find(|g| g.index == wg.index);
-            let avail = (wg.available_gb * 1024).max(0);
-            let required = wg.needs_reservation;
-            let min = if required {
-                hpc.rules.min_for(wg.index) * 1024
-            } else {
-                0
-            };
-            let max = if required {
-                hpc.rules.max_for(wg.index) * 1024
-            } else {
-                0
-            };
-            let legal = if required && min > 0 && avail < min {
-                0
-            } else if max > 0 {
-                avail.min(max)
-            } else {
-                avail
-            };
-            Gpu {
-                index: wg.index,
-                name: src
-                    .map(|g| g.name.clone())
-                    .unwrap_or_else(|| format!("GPU{}", wg.index)),
-                util: 0,
-                mem_total: wg.capacity_gb * 1024,
-                capacity_mib: wg.capacity_gb * 1024,
-                bookable_mib: Some(legal),
-                reserved_mib: wg.reserved_peak_gb * 1024,
-                reservation_required: required,
-                min_reserve_mib: min,
-                max_reserve_mib: max,
-                ..Default::default()
-            }
-        })
-        .collect()
-}
-
-fn eval_when_window(
-    h: &Host,
-    hpc: &HpcData,
-    w: &HpcWindow,
-    cfg: &Config,
-    total_mib: i64,
-) -> WhenEval {
-    let gpus = window_gpus(h, hpc, w);
-    let mut tmp = Host::new(h.alias.clone());
-    tmp.gpus = gpus.clone();
-
-    if let Some(need) = cfg.need {
-        let groups = fit_groups(&tmp, &need, None, cfg.same_model);
-        let chosen: Vec<(i64, i64)> = groups
-            .iter()
-            .find(|gr| group_fits(gr, &need, None))
-            .map(|gr| {
-                gr.cards
-                    .iter()
-                    .take(need.cards)
-                    .map(|g| (g.index, need.free_mib))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if chosen.len() >= need.cards {
-            let idx: Vec<String> = chosen.iter().map(|(i, _)| format!("GPU{i}")).collect();
-            return WhenEval {
-                fits: true,
-                detail: format!("fits {}", idx.join(" + ")),
-                picked: chosen,
-                gpus,
-            };
-        }
-        // Explain why: no room at all, room below the floor, or room but the
-        // requested size is outside the allowed reservation range.
-        let need_gb = (need.free_mib + 1023) / 1024;
-        let mut below: Vec<String> = Vec::new();
-        let mut outside: Vec<String> = Vec::new();
-        let mut enough: Vec<String> = Vec::new();
-        for wg in &w.gpus {
-            if wg.available_gb <= 0 {
-                continue;
-            }
-            let min = if wg.needs_reservation {
-                hpc.rules.min_for(wg.index)
-            } else {
-                0
-            };
-            let max = if wg.needs_reservation {
-                hpc.rules.max_for(wg.index)
-            } else {
-                0
-            };
-            if wg.available_gb * 1024 >= need.free_mib {
-                if min > 0 && need_gb < min {
-                    outside.push(format!("GPU{} needs ≥{min}G", wg.index));
-                } else if max > 0 && need_gb > max {
-                    outside.push(format!("GPU{} allows ≤{max}G", wg.index));
-                } else {
-                    enough.push(format!("GPU{} {}G", wg.index, wg.available_gb));
-                }
-            } else if min > 0 && wg.available_gb < min {
-                below.push(format!(
-                    "GPU{} {}G < floor {min}G",
-                    wg.index, wg.available_gb
-                ));
-            }
-        }
-        let detail = if !outside.is_empty() {
-            outside.join(", ")
-        } else if !below.is_empty() {
-            below.join(", ")
-        } else if !enough.is_empty() {
-            // Enough cards exist, but not enough of them for a multi-card job.
-            format!(
-                "only {} legal card{}: {}",
-                enough.len(),
-                if enough.len() == 1 { "" } else { "s" },
-                enough.join(", ")
-            )
-        } else if let Some(best) = w.gpus.iter().max_by_key(|g| g.available_gb) {
-            if best.available_gb > 0 {
-                format!(
-                    "best GPU{} {}G < {}G",
-                    best.index, best.available_gb, need_gb
-                )
-            } else {
-                "window full".to_string()
-            }
-        } else {
-            "window full".to_string()
-        };
-        return WhenEval {
-            fits: false,
-            detail,
-            picked: Vec::new(),
-            gpus,
-        };
-    }
-
-    if total_mib > 0 {
-        let plan = total_plan(&tmp, total_mib, None);
-        if plan.available >= total_mib {
-            let parts: Vec<String> = plan
-                .parts
-                .iter()
-                .map(|(gpu, mib)| format!("GPU{gpu} {}", mib_g(*mib)))
-                .collect();
-            return WhenEval {
-                fits: true,
-                detail: format!("fits total · {}", parts.join(" + ")),
-                picked: plan.parts.clone(),
-                gpus,
-            };
-        }
-        return WhenEval {
-            fits: false,
-            detail: format!(
-                "pool {} < {}",
-                size_mib(plan.available),
-                size_mib(total_mib)
-            ),
-            picked: Vec::new(),
-            gpus,
-        };
-    }
-
-    // No numeric target: the earliest window with any legal card wins.
-    let best = gpus
-        .iter()
-        .filter(|g| g.bookable_mib.unwrap_or(0) > 0)
-        .max_by_key(|g| g.bookable_mib.unwrap_or(0));
-    match best {
-        Some(g) => WhenEval {
-            fits: true,
-            detail: format!("GPU{} {}", g.index, gb_label(g.bookable_mib.unwrap_or(0))),
-            picked: vec![(g.index, g.bookable_mib.unwrap_or(0))],
-            gpus,
-        },
-        None => {
-            let raw_room = w.gpus.iter().any(|wg| wg.available_gb > 0);
-            WhenEval {
-                fits: false,
-                detail: if raw_room {
-                    "room exists, but only below a reservation floor".into()
-                } else {
-                    "window full".into()
-                },
-                picked: Vec::new(),
-                gpus,
-            }
-        }
-    }
-}
-
-/// Copy-ready booking line for a fitting window. Only required cards get a
-/// reservation; cards that need none are reported as direct targets.
-fn when_command(
-    hpc: &HpcData,
-    label: &str,
-    eval: &WhenEval,
-    cfg: &Config,
-    total_mib: i64,
-) -> Option<(String, bool)> {
-    let (start, dur) = label.split_once('/').unwrap_or(("+1h", "4h"));
-    let g = |idx: i64| eval.gpus.iter().find(|g| g.index == idx);
-    let mut direct: Vec<String> = Vec::new();
-    let mut gpus: Vec<String> = Vec::new();
-    let mut mems: Vec<String> = Vec::new();
-    for &(idx, mib) in &eval.picked {
-        let Some(card) = g(idx) else { continue };
-        if !card.reservation_required {
-            direct.push(format!("GPU{idx}"));
-            continue;
-        }
-        let mem = if total_mib > 0 {
-            let lo = (card.min_reserve_mib / 1024).max(1);
-            let hi = if card.max_reserve_mib > 0 {
-                (card.max_reserve_mib / 1024).max(1)
-            } else {
-                (card.capacity_mib / 1024).max(1)
-            };
-            let want = ((mib + 1023) / 1024).max(lo);
-            want.min(hi)
-                .min((card.bookable_mib.unwrap_or(0) / 1024).max(0))
-        } else {
-            suggested_mem_gb(card, cfg.need.map(|n| n.free_mib))
-        };
-        if mem <= 0 {
-            return None;
-        }
-        gpus.push(idx.to_string());
-        mems.push(mem.to_string());
-    }
-    if gpus.is_empty() {
-        if direct.is_empty() {
-            return None;
-        }
-        return Some((
-            format!(
-                "no reservation needed: run directly on {}",
-                direct.join(",")
-            ),
-            false,
-        ));
-    }
-    let mem = if mems.iter().all(|m| m == &mems[0]) {
-        mems[0].clone()
-    } else {
-        mems.join(",")
-    };
-    let mut cmd = format!(
-        "hpc reserve --gpu {} --mem {} --start {} --duration {} --reason '<why>'",
-        gpus.join(","),
-        mem,
-        start,
-        dur
-    );
-    if hpc.rules.max_gpus_without_auth > 0 && gpus.len() as i64 > hpc.rules.max_gpus_without_auth {
-        cmd.push_str(" --auth-code <CODE>");
-    }
-    let mut text = cmd;
-    if !direct.is_empty() {
-        text.push_str(&format!("  (also direct: {})", direct.join(",")));
-    }
-    Some((text, true))
-}
-
-fn when_label(labels: &[String], i: usize) -> String {
-    labels
-        .get(i)
-        .cloned()
-        .unwrap_or_else(|| format!("#{}", i + 1))
-}
-
-fn when_body(
-    h: &Host,
-    hpc: &HpcData,
-    cfg: &Config,
-    width: usize,
-    total_mib: i64,
-    labels: &[String],
-) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    let windows = &hpc.windows;
-    let evals: Vec<WhenEval> = windows
-        .iter()
-        .map(|w| eval_when_window(h, hpc, w, cfg, total_mib))
-        .collect();
-    let earliest = evals.iter().position(|e| e.fits);
-
-    let target = if let Some(need) = cfg.need {
-        format!(" · need {}", need_label(&need))
-    } else if total_mib > 0 {
-        format!(" · total {}", size_mib(total_mib))
-    } else {
-        String::new()
-    };
-    let span = if windows.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{}…{}",
-            when_label(labels, 0),
-            when_label(labels, windows.len() - 1)
-        )
-    };
-    lines.push(seg_line(
-        &format!(
-            "  when  {} window{} {}{}",
-            windows.len(),
-            if windows.len() == 1 { "" } else { "s" },
-            span,
-            target
-        ),
-        Tone::Dim,
-    ));
-
-    match earliest {
-        Some(i) => {
-            let w = &windows[i];
-            let mut l = StyledLine::new();
-            l.push(Seg::new("  earliest  ", Tone::Dim));
-            l.push(Seg::new(
-                format!(
-                    "{} · {} → {}",
-                    when_label(labels, i),
-                    short_dt(&w.start),
-                    short_dt(&w.end)
-                ),
-                Tone::Green,
-            ));
-            l.push(Seg::new(format!(" · {}", evals[i].detail), Tone::Green));
-            lines.push(l);
-            if let Some((cmd, is_cmd)) =
-                when_command(hpc, &when_label(labels, i), &evals[i], cfg, total_mib)
-            {
-                let prefix = if is_cmd {
-                    "  booking   "
-                } else {
-                    "  direct    "
-                };
-                lines.extend(wrap_note(prefix, "            ", &cmd, width, Tone::Plain));
-                if is_cmd {
-                    lines.push(seg_line(
-                        "  note      printed only; remote commands are never executed",
-                        Tone::Dim,
-                    ));
-                }
-            }
-        }
-        None => {
-            let best = evals.iter().enumerate().max_by_key(|(_, e)| {
-                e.gpus
-                    .iter()
-                    .filter_map(|g| g.bookable_mib)
-                    .max()
-                    .unwrap_or(0)
-            });
-            let mut l = StyledLine::new();
-            l.push(Seg::new("  earliest  ", Tone::Dim));
-            l.push(Seg::new(
-                format!("none within the horizon ({} windows)", windows.len()),
-                Tone::Yellow,
-            ));
-            if let Some((i, _)) = best {
-                let avail = windows[i]
-                    .gpus
-                    .iter()
-                    .map(|g| g.available_gb)
-                    .max()
-                    .unwrap_or(0);
-                l.push(Seg::new(
-                    format!(
-                        " · best {} has {}G free on GPU{}",
-                        when_label(labels, i),
-                        avail,
-                        windows[i]
-                            .gpus
-                            .iter()
-                            .max_by_key(|g| g.available_gb)
-                            .map(|g| g.index)
-                            .unwrap_or(-1)
-                    ),
-                    Tone::Dim,
-                ));
-            }
-            lines.push(l);
-        }
-    }
-
-    // Per-window table. The `*` marks the earliest fitting window. Column
-    // widths follow the actual labels so a dense --step does not merge them.
-    let idx_w = usize::max(2, windows.len().to_string().len()) + 2;
-    let label_w = labels
-        .iter()
-        .take(windows.len())
-        .map(|l| l.width())
-        .max()
-        .unwrap_or(6)
-        .clamp(6, 14)
-        + 2;
-    let span_w = windows
-        .iter()
-        .map(|w| short_dt(&w.start).width() + 3 + short_dt(&w.end).width())
-        .max()
-        .unwrap_or(22)
-        .clamp(16, 30)
-        + 2;
-    lines.push(seg_line(
-        &format!(
-            "  {:<idx_w$}{:<label_w$}{:<span_w$}{}",
-            "#", "window", "start → end", "result"
-        ),
-        Tone::Dim,
-    ));
-    for (i, (w, e)) in windows.iter().zip(evals.iter()).enumerate() {
-        let mut l = StyledLine::new();
-        l.highlight = earliest == Some(i);
-        let mark = if earliest == Some(i) { "*" } else { "" };
-        l.push_raw(format!("  {:<idx_w$}", format!("{}{mark}", i + 1)));
-        l.push_raw(format!("{:<label_w$}", when_label(labels, i)));
-        let span = format!("{} → {}", short_dt(&w.start), short_dt(&w.end));
-        l.push_raw(format!("{:<span_w$}", fit(&span, span_w)));
-        let used = 2 + idx_w + label_w + span_w;
-        let tail_w = width.saturating_sub(used).max(12);
-        l.push(Seg::new(
-            fit(&e.detail, tail_w),
-            if e.fits { Tone::Green } else { Tone::Plain },
-        ));
-        lines.push(l);
-    }
-    lines
-}
-
-/// Multi-window planning view: one block per reservation backend, listing every
-/// queried window, the earliest that can take the job, and a booking command.
-pub fn build_when(
-    hosts: &[Host],
-    cfg: &Config,
-    roles: &Roles,
-    width: usize,
-    total_mib: i64,
-) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-    let labels = cfg.when_windows();
-    let mut any_backend = false;
-    for h in ordered(hosts, cfg) {
-        if !h.online {
-            lines.push(offline_line(h, width));
-            continue;
-        }
-        lines.extend(host_heading(h, cfg, roles, false, width, total_mib));
-        match &h.hpc {
-            Some(hpc) if !hpc.windows.is_empty() => {
-                any_backend = true;
-                lines.extend(when_body(h, hpc, cfg, width, total_mib, &labels));
-            }
-            Some(_) => {
-                any_backend = true;
-                lines.push(seg_line(
-                    "  when  backend returned no future windows (the avail query failed or is unsupported)",
-                    Tone::Yellow,
-                ));
-            }
-            None => lines.push(seg_line(
-                "  when  reservation backend did not answer (hpc missing or the query failed)",
-                Tone::Yellow,
-            )),
-        }
-        lines.push(StyledLine::new());
-    }
-    if !any_backend {
-        let configured: Vec<&str> = cfg
-            .local
-            .reservations
-            .iter()
-            .map(|r| r.host.as_str())
-            .filter(|a| {
-                hosts.iter().any(|h| {
-                    h.alias.eq_ignore_ascii_case(a) && host_visible(h, &cfg.filter, &cfg.exclude)
-                })
-            })
-            .collect();
-        if configured.is_empty() {
-            lines.push(seg_line(
-                "no visible host has a reservation backend; add a line like\n\
-                 `reservation <alias> hpc` to ~/.config/remote-state/config",
-                Tone::Dim,
-            ));
-        } else {
-            lines.push(seg_line(
-                &format!(
-                    "no backend data yet for {}; the host is offline or the probe failed \
-                     (retry, or add --all to see unreachable hosts)",
-                    configured.join(", ")
-                ),
-                Tone::Yellow,
-            ));
-        }
-    }
-    lines
-}
-
-fn seg_line(text: &str, tone: Tone) -> StyledLine {
-    let mut l = StyledLine::new();
-    l.push(Seg::new(text, tone));
-    l
-}
-
-/// Greedy word wrap with a fixed prefix on the first line and an indented
-/// continuation prefix.
-fn wrap_note(prefix: &str, cont: &str, body: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
-    let mut out = Vec::new();
-    let mut l = StyledLine::new();
-    l.push(Seg::new(prefix, Tone::Dim));
-    let mut used = prefix.width();
-    let mut first_word = true;
-    for word in body.split_whitespace() {
-        let w = word.width();
-        if !first_word && used + 1 + w > width && used > prefix.width() {
-            out.push(l);
-            l = StyledLine::new();
-            l.push(Seg::new(cont, Tone::Dim));
-            used = cont.width();
-            first_word = true;
-        }
-        if !first_word {
-            l.push_raw(" ");
-            used += 1;
-        }
-        l.push(Seg::new(word, tone));
-        used += w;
-        first_word = false;
-    }
-    out.push(l);
-    out
-}
-
-fn gb_label(mib: i64) -> String {
-    mib_g(mib)
-}
-
-fn reserve_body(
-    h: &Host,
-    hpc: &HpcData,
-    cfg: &Config,
-    width: usize,
-    stable: &HashSet<CardKey>,
-    total_mib: i64,
-) -> Vec<StyledLine> {
-    let mut lines = Vec::new();
-
-    // 1. Identity and the exact analysis window.
-    let mut id = StyledLine::new();
-    id.push(Seg::new("  reservation  ", Tone::Dim));
-    id.push(Seg::new(
-        format!("user {}", if hpc.user.is_empty() { "?" } else { &hpc.user }),
-        Tone::Plain,
-    ));
-    match hpc.window_label() {
-        Some(w) => id.push(Seg::new(format!("  ·  window {w}"), Tone::Plain)),
-        None => id.push(Seg::new(
-            "  ·  no window configured (whole-horizon worst case)",
-            Tone::Yellow,
-        )),
-    }
-    lines.push(id);
-    if hpc.window.is_none() {
-        lines.extend(wrap_note(
-            "      ",
-            "      ",
-            "Set `reservation <alias> hpc window=+1h/4h` in the local config to analyze a \
-             specific future window. hpc info's available_gb is the worst case over the \
-             entire future and says nothing about when the card is free.",
-            width,
-            Tone::Dim,
-        ));
-    }
-
-    // 2. Rules. These decide whether a reservation request is even legal.
-    let r = &hpc.rules;
-    let mut rules: Vec<String> = Vec::new();
-    if !r.required.is_empty() {
-        rules.push(format!(
-            "reservation required on GPU {}",
-            r.required_label()
-        ));
-    }
-    if !r.no_reservation.is_empty() {
-        let no: Vec<String> = r.no_reservation.iter().map(|g| g.to_string()).collect();
-        rules.push(format!("no reservation needed on GPU {}", no.join(",")));
-    }
-    if r.max_gpus_without_auth > 0 {
-        rules.push(format!(
-            "≤{} GPU{} without an auth code",
-            r.max_gpus_without_auth,
-            if r.max_gpus_without_auth == 1 {
-                ""
-            } else {
-                "s"
-            }
-        ));
-    }
-    if let Some((cards, gb)) = r.min_mem.first() {
-        rules.push(format!(
-            "min {}G per reservation on GPU {}",
-            gb,
-            crate::model::ranges_label(cards)
-        ));
-    }
-    if let Some((cards, gb)) = r.max_mem.first() {
-        rules.push(format!(
-            "max {}G per reservation on GPU {}",
-            gb,
-            crate::model::ranges_label(cards)
-        ));
-    }
-    if r.low_util_pct > 0 {
-        rules.push(format!(
-            "below {}% util for {}m may be reclaimed",
-            r.low_util_pct, r.low_util_window_min
-        ));
-    }
-    if r.grace_minutes > 0 {
-        rules.push(format!("{}m grace after a booking ends", r.grace_minutes));
-    }
-    if !rules.is_empty() {
-        lines.extend(wrap_note(
-            "  rules  ",
-            "         ",
-            &rules.join(" · "),
-            width,
-            Tone::Plain,
-        ));
-    }
-
-    // 3. Card table: live hardware figures next to bookable capacity.
-    let idx_w = 4;
-    let model_w = 14.min(width.saturating_sub(56)).max(8);
-    let mut hdr = StyledLine::new();
-    hdr.push(Seg::new(
-        format!("  {:<idx_w$}{:<model_w$}  ", "GPU", "MODEL"),
-        Tone::Accent,
-    ));
-    hdr.push(Seg::new(
-        format!("{:<24} {:<24} ", "NOW (hardware)", "BOOKABLE (window)"),
-        Tone::Accent,
-    ));
-    hdr.push(Seg::new("STATUS", Tone::Accent));
-    lines.push(hdr);
-
-    let mine_on = |gpu: i64| -> Option<&crate::model::HpcReservation> {
-        hpc.mine()
-            .find(|b| b.gpu == gpu && (b.state == "active" || b.state == "upcoming"))
-    };
-
-    for g in sorted_gpus(&h.gpus, true) {
-        if g.shared {
-            continue;
-        }
-        let mut l = StyledLine::new();
-        set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
-        l.push_raw(format!("  {:<idx_w$}", format!("{}", g.index)));
-        l.push_raw(format!(
-            "{:<model_w$}  ",
-            fit(&short_model(&g.name), model_w)
-        ));
-
-        // Prefer the backend's live figures; hpc status/info sample the same
-        // hardware and are the source the daemon itself reasons from.
-        let live = hpc.gpus.iter().find(|x| x.index == g.index);
-        let now = if let Some(n) = live {
-            let util = if g.util >= 0 {
-                format!("{}%", g.util)
-            } else {
-                "—".into()
-            };
-            format!(
-                "{} used {} free {:>4}",
-                mib_g(n.used_mem_mib),
-                mib_g(n.free_mem_mib),
-                util
-            )
-        } else if g.mem_total > 0 {
-            let free = (g.mem_total - g.mem_used.max(0)).max(0);
-            let util = if g.util >= 0 {
-                format!("{}%", g.util)
-            } else {
-                "—".into()
-            };
-            format!("{} free {:>4}", mib_g(free), util)
-        } else {
-            "—".to_string()
-        };
-        l.push(Seg::new(pad(&fit(&now, 24), 24), Tone::Plain));
-        l.push_raw(" ");
-
-        let bookable = match g.bookable_mib {
-            Some(b) if g.capacity_mib > 0 => format!(
-                "{} / {}{}",
-                gb_label(b),
-                gb_label(g.capacity_mib),
-                if g.reserved_mib > 0 {
-                    format!(" res {}", gb_label(g.reserved_mib))
-                } else {
-                    String::new()
-                }
-            ),
-            Some(b) => gb_label(b),
-            None => "—".into(),
-        };
-        l.push(Seg::new(pad(&fit(&bookable, 24), 24), Tone::Plain));
-        l.push_raw(" ");
-
-        let (status, tone) = if let Some(b) = mine_on(g.index) {
-            (
-                format!(
-                    "mine {} until {}",
-                    format_args!("{}G", b.memory_gb),
-                    short_dt(&b.end)
-                ),
-                Tone::Green,
-            )
-        } else if !g.reservation_required {
-            ("no reservation needed".to_string(), Tone::Green)
-        } else if g.bookable_mib.unwrap_or(0) <= 0 {
-            ("window full".to_string(), Tone::Red)
-        } else if g.min_reserve_mib > g.bookable_mib.unwrap_or(0) {
-            // Room remains, but less than this card's reservation floor, so no
-            // legal booking can use it in this window.
-            (
-                format!("no legal slot (floor {})", gb_label(g.min_reserve_mib)),
-                Tone::Yellow,
-            )
-        } else {
-            (
-                format!(
-                    "bookable{}",
-                    if g.min_reserve_mib > 0 {
-                        format!(" (min {})", gb_label(g.min_reserve_mib))
-                    } else {
-                        String::new()
-                    }
-                ),
-                Tone::Yellow,
-            )
-        };
-        l.push(Seg::new(status, tone));
-        lines.push(l);
-
-        if cfg.top {
-            if let Some(t) = reserve_top_line(h, hpc, g.index, width) {
-                lines.push(t);
-            }
-        }
-    }
-
-    // 4. Bookings that explain the bookable figures.
-    let active: Vec<&crate::model::HpcReservation> = hpc.active_bookings().collect();
-    if !active.is_empty() {
-        let mine: Vec<&&crate::model::HpcReservation> =
-            active.iter().filter(|b| b.user == hpc.user).collect();
-        if !mine.is_empty() {
-            lines.push(seg_line("  my bookings", Tone::Dim));
-            for b in mine {
-                lines.push(booking_line(b, width, Tone::Green, true));
-            }
-        }
-        let others: Vec<&&crate::model::HpcReservation> =
-            active.iter().filter(|b| b.user != hpc.user).collect();
-        if !others.is_empty() {
-            lines.push(seg_line("  other bookings", Tone::Dim));
-            for b in others {
-                lines.push(booking_line(b, width, Tone::Plain, false));
-            }
-        }
-    }
-
-    // 6. Analysis: what can this host actually take, and what would I run?
-    let mut analysis: Vec<String> = Vec::new();
-    let usable: Vec<&Gpu> = h
-        .gpus
-        .iter()
-        .filter(|g| {
-            let b = g.bookable_mib.unwrap_or(0);
-            b > 0 && !(g.reservation_required && g.min_reserve_mib > b)
-        })
-        .collect();
-    if usable.is_empty() {
-        analysis.push("no card has a legal reservation slot in this window".into());
-    } else {
-        let names: Vec<String> = usable
-            .iter()
-            .map(|g| format!("GPU{} {}", g.index, gb_label(g.bookable_mib.unwrap_or(0))))
-            .collect();
-        analysis.push(format!("bookable: {}", names.join(" · ")));
-    }
-
-    if let Some(need) = cfg.need {
-        let groups = fit_groups(h, &need, cfg.max_util, cfg.same_model);
-        let fitted: Vec<&Gpu> = groups
-            .iter()
-            .find(|gr| group_fits(gr, &need, cfg.max_util))
-            .map(|gr| gr.cards.clone())
-            .unwrap_or_default();
-        if fitted.len() >= need.cards {
-            analysis.push(format!(
-                "{} fits on GPU {}",
-                need_label(&need),
-                fitted
-                    .iter()
-                    .take(need.cards)
-                    .map(|g| g.index.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
-        } else {
-            // Distinguish "no room" from "room, but the allowed reservation
-            // size blocks it" — a common reservation-backend surprise.
-            let blocked: Vec<&Gpu> = h
-                .gpus
-                .iter()
-                .filter(|g| {
-                    g.reservation_required
-                        && g.bookable_mib.unwrap_or(0) >= need.free_mib
-                        && ((g.min_reserve_mib > 0 && need.free_mib < g.min_reserve_mib)
-                            || (g.max_reserve_mib > 0 && need.free_mib > g.max_reserve_mib))
-                })
-                .collect();
-            if !blocked.is_empty() {
-                let mins: Vec<String> = blocked
-                    .iter()
-                    .map(|g| {
-                        if g.min_reserve_mib > 0 {
-                            format!("GPU{} min {}", g.index, gb_label(g.min_reserve_mib))
-                        } else {
-                            format!("GPU{} max {}", g.index, gb_label(g.max_reserve_mib))
-                        }
-                    })
-                    .collect();
-                analysis.push(format!(
-                    "{} does not fit as a reservation size: {}",
-                    need_label(&need),
-                    mins.join(" · ")
-                ));
-            } else {
-                analysis.push(format!(
-                    "{} does not fit in this window; best card has {} bookable",
-                    need_label(&need),
-                    gb_label(
-                        h.gpus
-                            .iter()
-                            .filter_map(|g| g.bookable_mib)
-                            .max()
-                            .unwrap_or(0)
-                    )
-                ));
-            }
-        }
-        let chosen: Vec<&Gpu> = fitted.iter().take(need.cards).copied().collect();
-        if chosen.len() == need.cards && chosen.iter().all(|g| !g.reservation_required) {
-            let gpus: Vec<String> = chosen.iter().map(|g| format!("GPU{}", g.index)).collect();
-            analysis.push(format!(
-                "no reservation needed for {}: run directly on {}",
-                need_label(&need),
-                gpus.join(",")
-            ));
-        } else if let Some(cmd) = reserve_command(h, hpc, cfg, &need) {
-            analysis.push(format!("suggested (read-only; not executed): {cmd}"));
-        }
-    } else {
-        if let Some(g) = sorted_gpus(&h.gpus, true)
-            .into_iter()
-            .find(|g| g.reservation_required && g.bookable_mib.unwrap_or(0) > 0)
-        {
-            let mem = suggested_mem_gb(g, None);
-            if mem > 0 {
-                let window = command_window(hpc);
-                let cmd = format!(
-                    "hpc reserve --gpu {} --mem {} --start {} --duration {} --reason '<why>'",
-                    g.index, mem, window.0, window.1
-                );
-                analysis.push(format!("suggested (read-only; not executed): {cmd}"));
-            }
-        }
-    }
-
-    if total_mib > 0 {
-        let plan = total_plan(h, total_mib, cfg.max_util);
-        let parts: Vec<String> = plan
-            .parts
-            .iter()
-            .map(|(gpu, mib)| format!("GPU{gpu} {}", gb_label(*mib)))
-            .collect();
-        if plan.available >= total_mib {
-            analysis.push(format!(
-                "total {} fits: {}",
-                size_mib(total_mib),
-                parts.join(" + ")
-            ));
-        } else {
-            analysis.push(format!(
-                "total {} short {}: bookable pool {}",
-                size_mib(total_mib),
-                size_mib(total_mib - plan.available),
-                size_mib(plan.available)
-            ));
-        }
-    }
-
-    for a in analysis {
-        lines.extend(wrap_note(
-            "  analysis  ",
-            "            ",
-            &a,
-            width,
-            Tone::Plain,
-        ));
-    }
-    lines.extend(wrap_note(
-        "  next  ",
-        "        ",
-        &format!(
-            "booking grants permission, not a process. After booking, run your job with \
-             --gpus device=<index>. Re-check any time with `hpc avail --start {} \
-             --duration {}`.",
-            command_window(hpc).0,
-            command_window(hpc).1
-        ),
-        width,
-        Tone::Dim,
-    ));
-    lines
-}
-
-fn booking_line(
-    b: &crate::model::HpcReservation,
-    width: usize,
-    tone: Tone,
-    mine: bool,
-) -> StyledLine {
-    let mut l = StyledLine::new();
-    l.push_raw(if mine { "    * " } else { "      " });
-    let head = format!(
-        "GPU{} {} {}→{} {}",
-        b.gpu,
-        format_args!("{}G", b.memory_gb),
-        short_dt(&b.start),
-        short_dt(&b.end),
-        b.state
-    );
-    l.push(Seg::new(head, tone));
-    l.push(Seg::new(format!("  {}  ", b.user), Tone::Dim));
-    let used: usize = l.segs.iter().map(Seg::width).sum();
-    l.push(Seg::new(
-        fit(&b.reason, width.saturating_sub(used).max(8)),
-        Tone::Dim,
-    ));
-    l
-}
-
-fn reserve_top_line(h: &Host, hpc: &HpcData, gpu: i64, width: usize) -> Option<StyledLine> {
-    if let Some(mut l) = top_proc_line(h, gpu, width) {
-        l.segs[0].text = format!("  GPU{:<2} top ", gpu);
-        return Some(l);
-    }
-    // `hpc status` also knows about processes that are not NVIDIA compute apps
-    // (or when --top did not ask nvidia-smi for the process list at all).
-    let p = hpc
-        .processes
-        .iter()
-        .filter(|p| p.gpu == gpu && p.mem_mib >= 256)
-        .max_by_key(|p| p.mem_mib)?;
-    let mut l = StyledLine::new();
-    l.push(Seg::new(format!("  GPU{:<2} top ", gpu), Tone::Dim));
-    l.push(Seg::new(format!("{} ", mib_g(p.mem_mib)), Tone::Plain));
-    let owner = if !p.container.is_empty() {
-        format!("container {}", p.container)
-    } else if !p.user.is_empty() {
-        format!("user {}", p.user)
-    } else {
-        "?".into()
-    };
-    push_owner(&mut l, &owner);
-    let name = p.name.rsplit('/').next().unwrap_or(&p.name);
-    let tail = format!("  ·  pid {}  ·  {}", p.pid, name);
-    let used: usize = l.segs.iter().map(Seg::width).sum();
-    l.push(Seg::new(fit(&tail, width.saturating_sub(used)), Tone::Dim));
-    Some(l)
-}
-
-/// Reservation size to suggest: the card's floor when the job size is
-/// unknown, otherwise the job size clamped into the legal range.
-fn suggested_mem_gb(g: &Gpu, need_mib: Option<i64>) -> i64 {
-    let cap = (g.capacity_mib / 1024).max(1);
-    let avail = (g.bookable_mib.unwrap_or(0) / 1024).max(0);
-    let lo = (g.min_reserve_mib / 1024).max(1);
-    let hi = if g.max_reserve_mib > 0 {
-        (g.max_reserve_mib / 1024).max(1)
-    } else {
-        cap
-    };
-    let want = match need_mib {
-        Some(m) => ((m + 1023) / 1024).max(1),
-        // No stated job size: suggest a modest 40G slot (or the card size /
-        // floor when smaller or larger), never the whole card by default.
-        None => lo.max(40.min(cap)),
-    };
-    let mem = want.clamp(lo, hi).min(cap);
-    if mem > avail {
-        return 0;
-    }
-    mem
-}
-
-/// `(+1h, 4h)` from the configured window, or a clearly editable default.
-fn command_window(hpc: &HpcData) -> (String, String) {
-    match hpc.window.as_deref().and_then(|w| w.split_once('/')) {
-        Some((start, dur)) => (start.to_string(), dur.to_string()),
-        None => ("+1h".into(), "4h".into()),
-    }
-}
-
-fn reserve_command(h: &Host, hpc: &HpcData, cfg: &Config, need: &Need) -> Option<String> {
-    let max_util = cfg.max_util;
-    let groups = fit_groups(h, need, max_util, cfg.same_model);
-    let cards: Vec<&Gpu> = groups
-        .iter()
-        .find(|gr| group_fits(gr, need, max_util))
-        .map(|gr| gr.cards.iter().copied().take(need.cards).collect())
-        .unwrap_or_default();
-    if cards.len() < need.cards {
-        return None;
-    }
-    // A card usable without a booking needs no command; only the required
-    // cards are worth reserving.
-    let cards: Vec<&Gpu> = cards
-        .into_iter()
-        .filter(|g| g.reservation_required)
-        .collect();
-    if cards.is_empty() {
-        return None;
-    }
-    let mut gpus: Vec<String> = Vec::new();
-    let mut mems: Vec<String> = Vec::new();
-    for g in &cards {
-        let mem = suggested_mem_gb(g, Some(need.free_mib));
-        if mem <= 0 {
-            return None;
-        }
-        gpus.push(g.index.to_string());
-        mems.push(mem.to_string());
-    }
-    let (start, dur) = command_window(hpc);
-    let mem = if mems.iter().all(|m| m == &mems[0]) {
-        mems[0].clone()
-    } else {
-        mems.join(",")
-    };
-    let mut cmd = format!(
-        "hpc reserve --gpu {} --mem {} --start {} --duration {} --reason '<why>'",
-        gpus.join(","),
-        mem,
-        start,
-        dur
-    );
-    let n = cards.len() as i64;
-    if hpc.rules.max_gpus_without_auth > 0 && n > hpc.rules.max_gpus_without_auth {
-        cmd.push_str(" --auth-code <CODE>");
-    }
-    Some(cmd)
-}
-
 /// The mount that contains `path`, preferring the longest match so a dataset
 /// below `/ssd` reports the space of the `/ssd` filesystem.
 fn fs_for_path<'a>(fs: &'a [Fs], path: &str) -> Option<&'a Fs> {
@@ -2788,6 +1647,7 @@ fn offline_line(h: &Host, width: usize) -> StyledLine {
     let err = h.error.clone().unwrap_or_else(|| "unreachable".into());
     let mut l = StyledLine::new();
     l.offline = true;
+    l.host_marker = Some(h.alias.clone());
     l.push(Seg::new("offline ", Tone::Yellow));
     l.push(Seg::new(h.label(), Tone::Plain));
     if !err.is_empty() {
@@ -2901,12 +1761,11 @@ pub fn build_all(
     for h in online {
         lines.extend(host_heading(h, cfg, roles, true, width, total_mib));
         lines.extend(paths_lines(h, roles, width));
-        let show_book = h.gpus.iter().any(|g| gpu_avail_mib(g) != gpu_free_mib(g));
-        if card_cols(width, show_book).wide {
-            lines.push(card_header(width, show_book));
+        if card_cols(width).wide {
+            lines.push(card_header(width));
         }
         for g in sorted_gpus(&h.gpus, sort_free) {
-            let mut l = card_line(g, width, show_book);
+            let mut l = card_line(g, width);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
@@ -2951,12 +1810,11 @@ pub fn build_gpu(
             continue;
         }
         lines.extend(host_heading(h, cfg, roles, false, width, total_mib));
-        let show_book = h.gpus.iter().any(|g| gpu_avail_mib(g) != gpu_free_mib(g));
-        if card_cols(width, show_book).wide {
-            lines.push(card_header(width, show_book));
+        if card_cols(width).wide {
+            lines.push(card_header(width));
         }
         for g in sorted_gpus(&h.gpus, sort_free) {
-            let mut l = card_line(g, width, show_book);
+            let mut l = card_line(g, width);
             set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
             lines.push(l);
             if cfg.top {
@@ -3065,6 +1923,1173 @@ pub fn build_data(hosts: &[Host], cfg: &Config, roles: &Roles, width: usize) -> 
     lines
 }
 
+/// Final width safety for workspace lines whose content comes from several
+/// sections and may carry long hostnames, paths or model names.
+pub fn clip_to_width(line: &mut StyledLine, max_width: usize) {
+    if max_width == 0 {
+        line.segs.clear();
+        return;
+    }
+    let total: usize = line.segs.iter().map(Seg::width).sum();
+    if total <= max_width {
+        return;
+    }
+    let target = max_width.saturating_sub(1);
+    let mut out: Vec<Seg> = Vec::new();
+    let mut used = 0usize;
+    for seg in line.segs.drain(..) {
+        let sw = seg.width();
+        if used + sw <= target {
+            used += sw;
+            out.push(seg);
+            continue;
+        }
+        let avail = target.saturating_sub(used);
+        let mut text = String::new();
+        let mut w = 0usize;
+        for ch in seg.text.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w + cw > avail {
+                break;
+            }
+            text.push(ch);
+            w += cw;
+        }
+        if !text.is_empty() || out.is_empty() {
+            text.push('…');
+            out.push(Seg::new(text, seg.tone));
+        }
+        break;
+    }
+    if !out.last().is_some_and(|s| s.text.ends_with('…')) {
+        if let Some(last) = out.last_mut() {
+            last.text.push('…');
+        } else {
+            out.push(Seg::new("…", Tone::Dim));
+        }
+    }
+    line.segs = out;
+}
+
+/// Offline status for a single host inside its workspace, using the same
+/// convention as the multi-host views.
+pub fn workspace_offline_line(h: &Host, width: usize) -> StyledLine {
+    offline_line(h, width)
+}
+
+/// Filesystem table for one host inside the workspace. The workspace header
+/// already carries the host identity, so the HOST column is omitted.
+pub fn build_workspace_data(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine> {
+    let role_w = 6;
+    let fixed = role_w + 6 + 8 + 7 + 7 + 7 + 4;
+    let mount_w = 24.min(width.saturating_sub(fixed)).max(8);
+    let mut lines = Vec::new();
+    let fs = dedup_fs(&h.fs);
+    if fs.is_empty() {
+        let mut l = StyledLine::new();
+        l.push(Seg::new("  no filesystem data yet", Tone::Dim));
+        lines.push(l);
+        return lines;
+    }
+    let mut hdr = StyledLine::new();
+    push_str_cell(&mut hdr, "ROLE", role_w);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "MOUNT", mount_w);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "TYPE", 8);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "SIZE", 7);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "USED", 7);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "FREE", 7);
+    hdr.push_raw(" ");
+    push_str_cell(&mut hdr, "USE", 4);
+    hdr.segs.iter_mut().for_each(|s| s.tone = Tone::Accent);
+    lines.push(hdr);
+
+    let mut rows: Vec<(Role, i64, Fs)> = fs
+        .into_iter()
+        .map(|f| (roles.classify_fs(&f), f.pct(), f))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    for (role, pct, f) in rows {
+        let mut l = StyledLine::new();
+        push_str_cell(&mut l, role.as_str(), role_w);
+        l.push_raw(" ");
+        push_str_cell(&mut l, &f.mount, mount_w);
+        l.push_raw(" ");
+        push_str_cell(&mut l, &f.fstype, 8);
+        l.push_raw(" ");
+        push_str_cell(&mut l, &human_kb(f.size), 7);
+        l.push_raw(" ");
+        push_str_cell(&mut l, &human_kb(f.used), 7);
+        l.push_raw(" ");
+        push_str_cell(&mut l, &human_kb(f.avail), 7);
+        l.push_raw(" ");
+        l.push(Seg::new(pad(&format!("{pct}%"), 4), pct_tone(pct)));
+        lines.push(l);
+    }
+    if let Some(l) = layout_labels_line(h) {
+        lines.push(l);
+    }
+    for l in &mut lines {
+        clip_to_width(l, width);
+    }
+    lines
+}
+
+/// GPU cards for one host inside the workspace. The workspace header is the
+/// host identity; this section only carries the card table and process rows.
+pub fn build_workspace_gpu(
+    h: &Host,
+    cfg: &Config,
+    width: usize,
+    sort_free: bool,
+    stable: &HashSet<CardKey>,
+) -> Vec<StyledLine> {
+    let mut lines = Vec::new();
+    if h.gpus.is_empty() {
+        let mut l = StyledLine::new();
+        l.push(Seg::new("  no NVIDIA GPU", Tone::Dim));
+        lines.push(l);
+    } else {
+        if card_cols(width).wide {
+            lines.push(card_header(width));
+        }
+        for g in sorted_gpus(&h.gpus, sort_free) {
+            let mut l = card_line(g, width);
+            set_highlight(&mut l, stable.contains(&(h.alias.clone(), g.index)));
+            lines.push(l);
+            if cfg.top {
+                if let Some(t) = top_proc_line(h, g.index, width) {
+                    lines.push(t);
+                }
+            }
+        }
+    }
+    if cfg.procs && !h.procs.is_empty() {
+        for p in &h.procs {
+            let mut l = StyledLine::new();
+            l.push_raw(format!("    {:<8} ", p.pid));
+            l.push_raw(pad(&fit(&p.owner(), 14), 14));
+            l.push_raw(" ");
+            l.push_raw(pad(&if p.mem >= 0 { mib_g(p.mem) } else { "-".into() }, 7));
+            l.push_raw(" ");
+            let room = width.saturating_sub(35).max(10);
+            l.push(Seg::new(fit(&p.cmd, room), Tone::Dim));
+            lines.push(l);
+        }
+    }
+    for l in &mut lines {
+        clip_to_width(l, width);
+    }
+    lines
+}
+
+fn fmt_uptime(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".into();
+    }
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{d}d{h}h")
+    } else if h > 0 {
+        format!("{h}h{m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn workspace_system_line(h: &Host, cfg: &Config) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("  system   ", Tone::Dim));
+    let Some(i) = &h.info else {
+        l.push(Seg::new("no system info", Tone::Dim));
+        return l;
+    };
+    l.push(Seg::new(fit(&i.hostname, 36), Tone::Plain));
+    if i.nproc > 0 {
+        l.push(Seg::new(format!("  {}c", i.nproc), Tone::Dim));
+    }
+    if i.load[0] >= 0.0 {
+        l.push(Seg::new(format!("  load {:.2}", i.load[0]), Tone::Dim));
+    }
+    if i.uptime > 0 {
+        l.push(Seg::new(
+            format!("  up {}", fmt_uptime(i.uptime)),
+            Tone::Dim,
+        ));
+    }
+    if cfg.show_ram {
+        if let Some((u, t, p)) = h.ram() {
+            l.push(Seg::new(format!("  RAM {u}/{t}G {p}%"), Tone::Dim));
+        }
+    }
+    l
+}
+
+pub fn workspace_gpu_summary_line(h: &Host, cfg: &Config, total_mib: i64) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("  gpu      ", Tone::Dim));
+    if h.gpus.is_empty() {
+        l.push(Seg::new("no NVIDIA GPU", Tone::Dim));
+        return l;
+    }
+    if h.gpus.iter().any(|g| g.shared) {
+        let n = h.gpus.len();
+        l.push(Seg::new(
+            if n == 1 {
+                "GPU shared".to_string()
+            } else {
+                format!("GPU shared ×{n}")
+            },
+            Tone::Dim,
+        ));
+        return l;
+    }
+    let n = h.gpus.len();
+    let free_cards = h
+        .gpus
+        .iter()
+        .filter(|g| headroom(g) == Headroom::Idle && !nearly_full(g))
+        .count();
+    let max_free = h.gpus.iter().filter_map(gpu_free_mib).max();
+    if let Some(m) = max_free {
+        l.push(Seg::new("max free ", Tone::Dim));
+        l.push(Seg::new(mib_g(m), Tone::Bold));
+        l.push(Seg::new(" · ", Tone::Faint));
+    }
+    l.push(Seg::new(
+        format!("{free_cards}/{n} idle"),
+        if free_cards > 0 {
+            Tone::Green
+        } else {
+            Tone::Yellow
+        },
+    ));
+    if let Some(need) = cfg.need {
+        let groups = fit_groups(h, &need, cfg.max_util, cfg.same_model);
+        let best = groups.first();
+        let enough = best.map(|g| g.cards.len()).unwrap_or(0);
+        let idle = best.map(|g| idle_count(&g.cards)).unwrap_or(0);
+        let ready = best
+            .map(|g| group_ready(&g.cards, cfg.max_util))
+            .unwrap_or(0);
+        let model = best.map(|g| g.model.as_str()).unwrap_or("");
+        let model_prefix = if model.is_empty() {
+            String::new()
+        } else {
+            format!("{model} ")
+        };
+        if enough >= need.cards && ready >= need.cards {
+            l.push(Seg::new(
+                format!(" · FIT {}", need_with_model(&need, model)),
+                Tone::Green,
+            ));
+        } else if enough >= need.cards {
+            let why = if need.cards > 1 {
+                format!("{ready}/{} idle/warm", need.cards)
+            } else {
+                format!("{idle} idle")
+            };
+            l.push(Seg::new(
+                format!(" · MEM {} · {why}", need_with_model(&need, model)),
+                Tone::Yellow,
+            ));
+        } else if enough > 0 {
+            l.push(Seg::new(
+                format!(
+                    " · {model_prefix}{enough}/{} ≥{}",
+                    need.cards,
+                    size_mib(need.free_mib)
+                ),
+                Tone::Yellow,
+            ));
+        } else {
+            l.push(Seg::new(
+                format!(" · no card ≥{}", size_mib(need.free_mib)),
+                Tone::Dim,
+            ));
+        }
+    } else if cfg.min_free_mib > 0 {
+        let enough = h
+            .gpus
+            .iter()
+            .filter(|g| {
+                !g.shared && g.mem_total > 0 && gpu_free_mib(g).unwrap_or(0) >= cfg.min_free_mib
+            })
+            .count();
+        l.push(Seg::new(
+            format!(" · {enough}/{n} ≥{}", size_mib(cfg.min_free_mib)),
+            if enough > 0 { Tone::Green } else { Tone::Dim },
+        ));
+    }
+    if total_mib > 0 {
+        let plan = total_plan(h, total_mib, cfg.max_util);
+        let label = total_label(&plan, total_mib);
+        if plan.available >= total_mib {
+            l.push(Seg::new(
+                format!(" · TOTAL {}: {label}", size_mib(total_mib)),
+                Tone::Green,
+            ));
+        } else if plan.allocated() > 0 {
+            l.push(Seg::new(
+                format!(
+                    " · TOTAL {}: {label} short {}",
+                    size_mib(total_mib),
+                    size_mib(total_mib - plan.allocated())
+                ),
+                Tone::Yellow,
+            ));
+        } else {
+            l.push(Seg::new(
+                format!(" · TOTAL {}: no cards", size_mib(total_mib)),
+                Tone::Dim,
+            ));
+        }
+    }
+    l
+}
+
+fn workspace_disk_lines(h: &Host, roles: &Roles, width: usize) -> Vec<StyledLine> {
+    let paths = paths_lines(h, roles, width);
+    if !paths.is_empty() {
+        return paths;
+    }
+    let mut l = StyledLine::new();
+    l.push(Seg::new("  disk     ", Tone::Dim));
+    let fs = dedup_fs(&h.fs);
+    if fs.is_empty() {
+        l.push(Seg::new("no filesystem data yet", Tone::Dim));
+        return vec![l];
+    }
+    let mut first = true;
+    for (role, label) in [
+        (Role::System, "SYS"),
+        (Role::Code, "CODE"),
+        (Role::Data, "DATA"),
+    ] {
+        if let Some((text, pct)) = role_cell(roles, role, &fs) {
+            if !first {
+                l.push(Seg::new("   ·   ", Tone::Faint));
+            }
+            l.push(Seg::new(format!("{label} "), Tone::Dim));
+            l.push(Seg::new(text, Tone::Plain));
+            l.push(Seg::new(format!(" {pct}%"), pct_tone(pct)));
+            first = false;
+        }
+    }
+    if first {
+        l.push(Seg::new("no local filesystem summary", Tone::Dim));
+    }
+    vec![l]
+}
+
+fn workspace_net_line(h: &Host, cfg: &Config) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("  net      ", Tone::Dim));
+    for (i, channel) in NetChannel::ALL.iter().enumerate() {
+        if i > 0 {
+            l.push(Seg::new("   ·   ", Tone::Faint));
+        }
+        let health = net_channel_health(h, *channel, cfg);
+        let spec = net_row_spec(h, *channel, cfg);
+        l.push(Seg::new(channel.label(), Tone::Plain));
+        l.push(Seg::new(" ", Tone::Plain));
+        l.push(Seg::new(health.glyph(), proxy_tone(health)));
+        l.push(Seg::new(format!(" {}", spec.service.0), spec.service.1));
+    }
+    l
+}
+
+/// Host overview: system identity, GPU availability, storage paths and the two
+/// net channels. The agent summary is appended by `agent_ui` because it uses
+/// the agent probe layout helpers.
+pub fn workspace_overview_lines(
+    h: &Host,
+    cfg: &Config,
+    roles: &Roles,
+    width: usize,
+    total_mib: i64,
+) -> Vec<StyledLine> {
+    let mut lines = vec![
+        workspace_system_line(h, cfg),
+        workspace_gpu_summary_line(h, cfg, total_mib),
+    ];
+    lines.extend(workspace_disk_lines(h, roles, width));
+    lines.push(workspace_net_line(h, cfg));
+    for l in &mut lines {
+        clip_to_width(l, width);
+    }
+    lines
+}
+
+// ------------------------------------------------------------- net view ----
+
+fn net_cell(l: &mut StyledLine, text: &str, width: usize, tone: Tone) {
+    l.push(Seg::new(pad(&fit(text, width), width), tone));
+}
+
+fn net_service_cell(local: Option<&LocalService>) -> (String, Tone) {
+    match local.map(|l| l.status).unwrap_or(LocalStatus::Missing) {
+        LocalStatus::Running => ("running".into(), Tone::Green),
+        LocalStatus::Stopped => ("stopped".into(), Tone::Yellow),
+        LocalStatus::Missing => ("none".into(), Tone::Dim),
+    }
+}
+
+fn net_tunnel_cell(l: &mut StyledLine, local: Option<&LocalService>, width: usize) {
+    let Some(f) = local.and_then(|l| l.forward.as_ref()) else {
+        net_cell(l, "–", width, Tone::Dim);
+        return;
+    };
+    let port = f.port.to_string();
+    let rest = format!("→{}", f.upstream);
+    let full = format!("{port}{rest}");
+    if full.width() <= width {
+        let port_w = port.width();
+        let rest = fit(&rest, width.saturating_sub(port_w));
+        let rest_w = rest.width();
+        l.push(Seg::new(port, Tone::Bold));
+        l.push(Seg::new(rest, Tone::Dim));
+        l.push_raw(" ".repeat(width.saturating_sub(port_w + rest_w)));
+    } else {
+        l.push(Seg::new(pad(&fit(&full, width), width), Tone::Dim));
+    }
+}
+
+fn net_env_cell(state: Option<&ProxyState>) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    let Some(probe) = &st.remote.last else {
+        return ("–".into(), Tone::Dim);
+    };
+    if probe.ssh_error.is_some() {
+        return ("–".into(), Tone::Dim);
+    }
+    if !probe.env_present {
+        return ("missing".into(), Tone::Yellow);
+    }
+    match probe.env_port {
+        Some(port) => match st.local.port() {
+            Some(tunnel) if port != tunnel => (format!(":{port}≠"), Tone::Yellow),
+            _ => (format!(":{port}"), Tone::Plain),
+        },
+        None => ("no port".into(), Tone::Yellow),
+    }
+}
+
+fn net_magpie_config_cell(state: Option<&MagpieState>) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    let Some(probe) = &st.remote.last else {
+        return ("–".into(), Tone::Dim);
+    };
+    if probe.ssh_error.is_some() {
+        return ("–".into(), Tone::Dim);
+    }
+    if !probe.installed {
+        return ("not installed".into(), Tone::Yellow);
+    }
+    if !probe.running {
+        return ("stopped".into(), Tone::Yellow);
+    }
+    let version = probe
+        .version
+        .clone()
+        .unwrap_or_else(|| "running".to_string());
+    match &probe.provider {
+        ProviderCheck::Points => (version, Tone::Green),
+        ProviderCheck::Unknown => (version, Tone::Plain),
+        ProviderCheck::Missing => ("no mac provider".into(), Tone::Yellow),
+        ProviderCheck::Mismatch(_) => (format!("{version} ≠"), Tone::Yellow),
+    }
+}
+
+fn net_magpie_provider_cell(probe: &MagpieProbe) -> (String, Tone) {
+    match &probe.provider {
+        ProviderCheck::Points => ("mac → tunnel".into(), Tone::Green),
+        ProviderCheck::Unknown => ("mac unknown".into(), Tone::Dim),
+        ProviderCheck::Missing => ("mac missing".into(), Tone::Yellow),
+        ProviderCheck::Mismatch(detail) => (format!("mac → {detail}"), Tone::Yellow),
+    }
+}
+
+fn net_listen_from(listeners: Vec<&Listener>) -> (String, Tone) {
+    if listeners.is_empty() {
+        return ("none".into(), Tone::Yellow);
+    }
+    if let Some(exposed) = listeners
+        .iter()
+        .find(|l| !crate::proxy::is_loopback(&l.addr))
+    {
+        return (format!("{}:{}", exposed.addr, exposed.port), Tone::Yellow);
+    }
+    let first = listeners[0];
+    (format!("{}:{}", first.addr, first.port), Tone::Plain)
+}
+
+fn net_listen_cell(state: Option<&ProxyState>) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    let Some(probe) = &st.remote.last else {
+        return ("–".into(), Tone::Dim);
+    };
+    if probe.ssh_error.is_some() {
+        return ("–".into(), Tone::Dim);
+    }
+    net_listen_from(st.relevant_listeners())
+}
+
+fn net_magpie_listen_cell(
+    state: Option<&MagpieState>,
+    settings: &MagpieSettings,
+    alias: &str,
+) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    let Some(probe) = &st.remote.last else {
+        return ("–".into(), Tone::Dim);
+    };
+    if probe.ssh_error.is_some() {
+        return ("–".into(), Tone::Dim);
+    }
+    net_listen_from(st.relevant_listeners(settings, alias))
+}
+
+fn net_reach_cell(state: Option<&ProxyState>) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    if st.remote.checking {
+        return ("checking…".into(), Tone::Dim);
+    }
+    let Some(probe) = &st.remote.last else {
+        return if st.local.status == LocalStatus::Missing {
+            ("–".into(), Tone::Dim)
+        } else {
+            ("unchecked".into(), Tone::Dim)
+        };
+    };
+    if probe.ssh_error.is_some() {
+        return ("ssh failed".into(), Tone::Red);
+    }
+    match &probe.reach {
+        Reach::Unchecked => ("unchecked".into(), Tone::Dim),
+        Reach::Ok { code, latency_ms } => (format!("ok {code} {latency_ms}ms"), Tone::Green),
+        Reach::Timeout => ("timeout".into(), Tone::Red),
+        Reach::Failed(detail) => (detail.clone(), Tone::Red),
+    }
+}
+
+fn net_magpie_reach_cell(state: Option<&MagpieState>) -> (String, Tone) {
+    let Some(st) = state else {
+        return ("–".into(), Tone::Dim);
+    };
+    if st.remote.checking {
+        return ("checking…".into(), Tone::Dim);
+    }
+    let Some(probe) = &st.remote.last else {
+        return if st.local.status == LocalStatus::Missing {
+            ("–".into(), Tone::Dim)
+        } else {
+            ("unchecked".into(), Tone::Dim)
+        };
+    };
+    if probe.ssh_error.is_some() {
+        return ("ssh failed".into(), Tone::Red);
+    }
+    match &probe.reach {
+        Reach::Unchecked => ("unchecked".into(), Tone::Dim),
+        Reach::Ok { code, latency_ms } => (format!("ok {code} {latency_ms}ms"), Tone::Green),
+        Reach::Timeout => ("timeout".into(), Tone::Red),
+        Reach::Failed(detail) => (detail.clone(), Tone::Red),
+    }
+}
+
+fn net_notes(
+    state: &ProxyState,
+    settings: &ProxySettings,
+    width: usize,
+    lines: &mut Vec<StyledLine>,
+) {
+    if let Some(probe) = &state.remote.last {
+        if let Some(err) = &probe.ssh_error {
+            lines.extend(wrap_note("  ssh ", "      ", err, width, Tone::Red));
+        }
+    }
+    let warnings = state.warnings(settings);
+    if !warnings.is_empty() {
+        lines.extend(wrap_note(
+            "  ! ",
+            "    ",
+            &warnings.join(" · "),
+            width,
+            Tone::Yellow,
+        ));
+    }
+    if state.local.status != LocalStatus::Running {
+        if let Some(err) = &state.local.last_error {
+            lines.extend(wrap_note(
+                "  ! ",
+                "    ",
+                &format!("last launch error: {err}"),
+                width,
+                Tone::Yellow,
+            ));
+        }
+    }
+}
+
+fn net_magpie_notes(
+    state: &MagpieState,
+    settings: &MagpieSettings,
+    alias: &str,
+    width: usize,
+    lines: &mut Vec<StyledLine>,
+) {
+    if let Some(probe) = &state.remote.last {
+        if let Some(err) = &probe.ssh_error {
+            lines.extend(wrap_note("  ssh ", "      ", err, width, Tone::Red));
+        }
+    }
+    let warnings = state.warnings(settings, alias);
+    if !warnings.is_empty() {
+        lines.extend(wrap_note(
+            "  ! ",
+            "    ",
+            &warnings.join(" · "),
+            width,
+            Tone::Yellow,
+        ));
+    }
+    if state.local.status != LocalStatus::Running {
+        if let Some(err) = &state.local.last_error {
+            lines.extend(wrap_note(
+                "  ! ",
+                "    ",
+                &format!("last launch error: {err}"),
+                width,
+                Tone::Yellow,
+            ));
+        }
+    }
+}
+
+pub fn net_local_gateways_line(cfg: &Config) -> StyledLine {
+    let g = &cfg.net_gateways;
+    let mut l = StyledLine::new();
+    l.push(Seg::new("local  ", Tone::Dim));
+    l.push(Seg::new("proxy ", Tone::Dim));
+    l.push(Seg::new(&cfg.local.proxy.upstream, Tone::Plain));
+    l.push(Seg::new(" ", Tone::Faint));
+    if !g.checked {
+        l.push(Seg::new("…", Tone::Dim));
+    } else if g.proxy.ok {
+        l.push(Seg::new("✓", Tone::Green));
+    } else {
+        l.push(Seg::new("✗", Tone::Red));
+        if !g.proxy.detail.is_empty() {
+            l.push(Seg::new(format!(" ({})", g.proxy.detail), Tone::Dim));
+        }
+    }
+    l.push(Seg::new("   ·   ", Tone::Faint));
+    l.push(Seg::new("magpie ", Tone::Dim));
+    l.push(Seg::new(&cfg.local.magpie.upstream, Tone::Plain));
+    l.push(Seg::new(" ", Tone::Faint));
+    if !g.checked {
+        l.push(Seg::new("…", Tone::Dim));
+    } else if g.magpie.ok {
+        l.push(Seg::new("✓", Tone::Green));
+        if !g.magpie.detail.is_empty() {
+            l.push(Seg::new(format!(" {}", g.magpie.detail), Tone::Dim));
+        }
+    } else {
+        l.push(Seg::new("✗", Tone::Red));
+        if !g.magpie.detail.is_empty() {
+            l.push(Seg::new(format!(" ({})", g.magpie.detail), Tone::Dim));
+        }
+    }
+    l
+}
+
+/// Detailed net table: local LaunchAgent state, tunnel forward, remote
+/// proxy.env or remote Magpie readiness, listener bind, end-to-end result and
+/// check time for both independent channels (proxy and magpie). This is read
+/// at startup and refreshed only on `r`, not polled.
+pub struct NetView {
+    pub lines: Vec<StyledLine>,
+    /// Line range of the selected `(host, channel)` row/block, if any.
+    pub selected: Option<(usize, usize)>,
+}
+
+pub fn build_net(hosts: &[Host], cfg: &Config, width: usize) -> Vec<StyledLine> {
+    build_net_view(hosts, cfg, width, None).lines
+}
+
+struct NetRowSpec<'a> {
+    health: Health,
+    has_service: bool,
+    service: (String, Tone),
+    tunnel_local: Option<&'a LocalService>,
+    remote: (String, Tone),
+    listen: (String, Tone),
+    reach: (String, Tone),
+    checked: &'a str,
+}
+
+fn wrap_note(prefix: &str, cont: &str, body: &str, width: usize, tone: Tone) -> Vec<StyledLine> {
+    let mut out = Vec::new();
+    let mut l = StyledLine::new();
+    l.push(Seg::new(prefix, Tone::Dim));
+    let mut used = prefix.width();
+    let mut first_word = true;
+    for word in body.split_whitespace() {
+        let w = word.width();
+        if !first_word && used + 1 + w > width && used > prefix.width() {
+            out.push(l);
+            l = StyledLine::new();
+            l.push(Seg::new(cont, Tone::Dim));
+            used = cont.width();
+            first_word = true;
+        }
+        if !first_word {
+            l.push_raw(" ");
+            used += 1;
+        }
+        l.push(Seg::new(word, tone));
+        used += w;
+        first_word = false;
+    }
+    out.push(l);
+    out
+}
+
+fn net_row_spec<'a>(h: &'a Host, channel: NetChannel, cfg: &Config) -> NetRowSpec<'a> {
+    match channel {
+        NetChannel::Proxy => {
+            let state = h.proxy.as_ref();
+            let local = state.map(|s| &s.local);
+            let checked = state
+                .and_then(|s| s.remote.checked_at.as_deref())
+                .unwrap_or("–");
+            NetRowSpec {
+                health: state
+                    .map(|s| s.health(&cfg.local.proxy))
+                    .unwrap_or(Health::Missing),
+                has_service: local.is_some_and(|l| l.status != LocalStatus::Missing),
+                service: net_service_cell(local),
+                tunnel_local: local,
+                remote: net_env_cell(state),
+                listen: net_listen_cell(state),
+                reach: net_reach_cell(state),
+                checked,
+            }
+        }
+        NetChannel::Magpie => {
+            let state = h.magpie.as_ref();
+            let local = state.map(|s| &s.local);
+            let checked = state
+                .and_then(|s| s.remote.checked_at.as_deref())
+                .unwrap_or("–");
+            NetRowSpec {
+                health: state
+                    .map(|s| s.health(&cfg.local.magpie, &h.alias))
+                    .unwrap_or(Health::Missing),
+                has_service: local.is_some_and(|l| l.status != LocalStatus::Missing),
+                service: net_service_cell(local),
+                tunnel_local: local,
+                remote: net_magpie_config_cell(state),
+                listen: net_magpie_listen_cell(state, &cfg.local.magpie, &h.alias),
+                reach: net_magpie_reach_cell(state),
+                checked,
+            }
+        }
+    }
+}
+
+fn net_channel_health(h: &Host, channel: NetChannel, cfg: &Config) -> Health {
+    match channel {
+        NetChannel::Proxy => h
+            .proxy
+            .as_ref()
+            .map(|s| s.health(&cfg.local.proxy))
+            .unwrap_or(Health::Missing),
+        NetChannel::Magpie => h
+            .magpie
+            .as_ref()
+            .map(|s| s.health(&cfg.local.magpie, &h.alias))
+            .unwrap_or(Health::Missing),
+    }
+}
+
+/// Host heading shared by the wide and narrow net layouts. The alias appears
+/// once per host block; the two channel cards beneath it carry the prominent
+/// `proxy` / `magpie` titles instead of repeating the host name on every row.
+fn net_host_heading(h: &Host) -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("▌ ", Tone::Accent));
+    l.push(Seg::new(h.label(), Tone::Bold));
+    l
+}
+
+/// Fixed-width channel cell for the wide net table: bold channel name plus the
+/// coloured detailed-health glyph.
+fn net_channel_cell(l: &mut StyledLine, channel: NetChannel, health: Health, width: usize) {
+    let label = channel.label();
+    let glyph = health.glyph();
+    let used = label.width() + 1 + glyph.width();
+    l.push(Seg::new(label, Tone::Bold));
+    l.push(Seg::new(" ", Tone::Plain));
+    l.push(Seg::new(glyph, proxy_tone(health)));
+    l.push_raw(" ".repeat(width.saturating_sub(used)));
+}
+
+/// Wrap detail fields for a narrow channel card, keeping a four-space gutter
+/// and separator dots between fields. The first segment starts with two
+/// spaces so selection replaces them with the `▸ ` marker without shifting.
+fn wrap_net_fields(fields: Vec<Vec<Seg>>, width: usize) -> Vec<StyledLine> {
+    const INDENT: &str = "    ";
+    const SEP: &str = "  ·  ";
+    let mut out = Vec::new();
+    let mut cur = StyledLine::new();
+    cur.push_raw(INDENT);
+    let mut cur_w = INDENT.width();
+    for field in fields {
+        let fw: usize = field.iter().map(Seg::width).sum();
+        let sep_w = if cur_w > INDENT.width() {
+            SEP.width()
+        } else {
+            0
+        };
+        if cur_w > INDENT.width() && cur_w + sep_w + fw > width {
+            out.push(cur);
+            cur = StyledLine::new();
+            cur.push_raw(INDENT);
+            cur_w = INDENT.width();
+        }
+        if cur_w > INDENT.width() {
+            cur.push(Seg::new(SEP, Tone::Faint));
+            cur_w += SEP.width();
+        }
+        for seg in field {
+            cur_w += seg.width();
+            cur.push(seg);
+        }
+    }
+    if cur_w > INDENT.width() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Detailed net view with an optional selected channel card. Each visible host
+/// has one heading and two cards underneath (proxy then magpie); selection is
+/// still indexed over visible host × channel rows.
+pub fn build_net_view(
+    hosts: &[Host],
+    cfg: &Config,
+    width: usize,
+    selected: Option<usize>,
+) -> NetView {
+    build_net_view_inner(hosts, cfg, width, selected, true, true)
+}
+
+/// Net section for a host workspace: the workspace header already names the
+/// host, so the per-host heading is omitted while the local gateway baseline
+/// and all channel actions stay intact.
+pub fn build_workspace_net(
+    h: &Host,
+    cfg: &Config,
+    width: usize,
+    selected: Option<usize>,
+) -> NetView {
+    build_net_view_inner(std::slice::from_ref(h), cfg, width, selected, false, true)
+}
+
+fn build_net_view_inner(
+    hosts: &[Host],
+    cfg: &Config,
+    width: usize,
+    selected: Option<usize>,
+    show_identity: bool,
+    show_local: bool,
+) -> NetView {
+    let proxy_settings = &cfg.local.proxy;
+    let magpie_settings = &cfg.local.magpie;
+    let visible: Vec<&Host> = hosts
+        .iter()
+        .filter(|h| host_visible(h, &cfg.filter, &cfg.exclude))
+        .collect();
+    let total_rows = visible.len() * NetChannel::ALL.len();
+    let selected = selected.filter(|i| *i < total_rows);
+    let mut lines = Vec::new();
+    let mut selected_span = None;
+    const CHANNEL_W: usize = 10;
+    const SERVICE_W: usize = 7;
+    const TUNNEL_W: usize = 21;
+    const REMOTE_W: usize = 16;
+    const LISTEN_W: usize = 16;
+    const REACH_W: usize = 19;
+    const CHECKED_W: usize = 8;
+    const GUTTER: usize = 2;
+    let needed = GUTTER
+        + CHANNEL_W
+        + 1
+        + SERVICE_W
+        + 1
+        + TUNNEL_W
+        + 1
+        + REMOTE_W
+        + 1
+        + LISTEN_W
+        + 1
+        + REACH_W
+        + 1
+        + CHECKED_W;
+
+    if show_local && !visible.is_empty() {
+        lines.push(net_local_gateways_line(cfg));
+    }
+
+    if width >= needed && !visible.is_empty() {
+        let mut hdr = StyledLine::new();
+        hdr.push_raw(" ".repeat(GUTTER));
+        let cols = [
+            ("CHANNEL", CHANNEL_W),
+            ("SERVICE", SERVICE_W),
+            ("TUNNEL", TUNNEL_W),
+            ("REMOTE", REMOTE_W),
+            ("LISTEN", LISTEN_W),
+            ("REACH", REACH_W),
+            ("CHECKED", CHECKED_W),
+        ];
+        for (i, (text, w)) in cols.iter().enumerate() {
+            if i > 0 {
+                hdr.push_raw(" ");
+            }
+            net_cell(&mut hdr, text, *w, Tone::Accent);
+        }
+        lines.push(hdr);
+
+        for (vi, h) in visible.iter().enumerate() {
+            if vi > 0 {
+                lines.push(StyledLine::new());
+            }
+            if show_identity {
+                lines.push(net_host_heading(h));
+            }
+            for channel in NetChannel::ALL {
+                let row_idx = vi * NetChannel::ALL.len() + channel.index();
+                let start = lines.len();
+                let spec = net_row_spec(h, channel, cfg);
+                let mut row = StyledLine::new();
+                row.push_raw(" ".repeat(GUTTER));
+                net_channel_cell(&mut row, channel, spec.health, CHANNEL_W);
+                row.push_raw(" ");
+                net_cell(&mut row, &spec.service.0, SERVICE_W, spec.service.1);
+                if spec.has_service {
+                    row.push_raw(" ");
+                    net_tunnel_cell(&mut row, spec.tunnel_local, TUNNEL_W);
+                    row.push_raw(" ");
+                    net_cell(&mut row, &spec.remote.0, REMOTE_W, spec.remote.1);
+                    row.push_raw(" ");
+                    net_cell(&mut row, &spec.listen.0, LISTEN_W, spec.listen.1);
+                    row.push_raw(" ");
+                    net_cell(&mut row, &spec.reach.0, REACH_W, spec.reach.1);
+                    row.push_raw(" ");
+                    net_cell(&mut row, spec.checked, CHECKED_W, Tone::Dim);
+                }
+                lines.push(row);
+                match channel {
+                    NetChannel::Proxy => {
+                        if let Some(st) = h.proxy.as_ref() {
+                            net_notes(st, proxy_settings, width, &mut lines);
+                        }
+                    }
+                    NetChannel::Magpie => {
+                        if let Some(st) = h.magpie.as_ref() {
+                            net_magpie_notes(st, magpie_settings, &h.alias, width, &mut lines);
+                        }
+                    }
+                }
+                if selected == Some(row_idx) {
+                    for line in &mut lines[start..] {
+                        if !line.segs.is_empty() {
+                            set_highlight(line, true);
+                        }
+                    }
+                    selected_span = Some((start, lines.len()));
+                }
+            }
+        }
+    } else if !visible.is_empty() {
+        for (vi, h) in visible.iter().enumerate() {
+            if vi > 0 {
+                lines.push(StyledLine::new());
+            }
+            if show_identity {
+                lines.push(net_host_heading(h));
+            }
+            for channel in NetChannel::ALL {
+                let row_idx = vi * NetChannel::ALL.len() + channel.index();
+                let start = lines.len();
+                let health = net_channel_health(h, channel, cfg);
+                let (svc, svc_tone, pid) = match channel {
+                    NetChannel::Proxy => {
+                        let local = h.proxy.as_ref().map(|s| &s.local);
+                        let (svc, tone) = net_service_cell(local);
+                        (svc, tone, local.and_then(|l| l.pid))
+                    }
+                    NetChannel::Magpie => {
+                        let local = h.magpie.as_ref().map(|s| &s.local);
+                        let (svc, tone) = net_service_cell(local);
+                        (svc, tone, local.and_then(|l| l.pid))
+                    }
+                };
+                let mut title = StyledLine::new();
+                title.push_raw("  ");
+                title.push(Seg::new(channel.label(), Tone::Bold));
+                title.push(Seg::new(" ", Tone::Plain));
+                title.push(Seg::new(health.glyph(), proxy_tone(health)));
+                title.push(Seg::new("  ", Tone::Plain));
+                title.push(Seg::new(svc, svc_tone));
+                if let Some(pid) = pid {
+                    title.push(Seg::new(format!("  pid {pid}"), Tone::Dim));
+                }
+                lines.push(title);
+
+                match channel {
+                    NetChannel::Proxy => {
+                        if let Some(st) = h.proxy.as_ref() {
+                            let local = &st.local;
+                            if local.status != LocalStatus::Missing || local.parse_error.is_some() {
+                                if let Some(f) = &local.forward {
+                                    let mut l = StyledLine::new();
+                                    l.push_raw("    ");
+                                    l.push(Seg::new("tunnel ", Tone::Dim));
+                                    l.push(Seg::new(f.port.to_string(), Tone::Bold));
+                                    l.push(Seg::new(format!("→{}", f.upstream), Tone::Dim));
+                                    lines.push(l);
+                                }
+                            }
+                            if local.status != LocalStatus::Missing
+                                && (st.remote.last.is_some() || st.remote.checking)
+                            {
+                                let (env, env_tone) = net_env_cell(Some(st));
+                                let (listen, listen_tone) = net_listen_cell(Some(st));
+                                let (reach, reach_tone) = net_reach_cell(Some(st));
+                                let mut fields: Vec<Vec<Seg>> = vec![
+                                    vec![Seg::new("env ", Tone::Dim), Seg::new(env, env_tone)],
+                                    vec![
+                                        Seg::new("listen ", Tone::Dim),
+                                        Seg::new(listen, listen_tone),
+                                    ],
+                                    vec![
+                                        Seg::new("reach ", Tone::Dim),
+                                        Seg::new(reach, reach_tone),
+                                    ],
+                                ];
+                                if let Some(at) = &st.remote.checked_at {
+                                    fields.push(vec![
+                                        Seg::new("checked ", Tone::Dim),
+                                        Seg::new(at.clone(), Tone::Dim),
+                                    ]);
+                                }
+                                lines.extend(wrap_net_fields(fields, width));
+                            }
+                            net_notes(st, proxy_settings, width, &mut lines);
+                        }
+                    }
+                    NetChannel::Magpie => {
+                        if let Some(st) = h.magpie.as_ref() {
+                            let local = &st.local;
+                            if local.status != LocalStatus::Missing || local.parse_error.is_some() {
+                                if let Some(f) = &local.forward {
+                                    let mut l = StyledLine::new();
+                                    l.push_raw("    ");
+                                    l.push(Seg::new("tunnel ", Tone::Dim));
+                                    l.push(Seg::new(f.port.to_string(), Tone::Bold));
+                                    l.push(Seg::new(format!("→{}", f.upstream), Tone::Dim));
+                                    lines.push(l);
+                                }
+                            }
+                            if local.status != LocalStatus::Missing
+                                && (st.remote.last.is_some() || st.remote.checking)
+                            {
+                                let (cfg_cell, cfg_tone) = net_magpie_config_cell(Some(st));
+                                let mut fields: Vec<Vec<Seg>> = vec![vec![
+                                    Seg::new("remote ", Tone::Dim),
+                                    Seg::new(cfg_cell, cfg_tone),
+                                ]];
+                                if let Some(probe) = &st.remote.last {
+                                    if probe.ssh_error.is_none() {
+                                        let (prov, prov_tone) = net_magpie_provider_cell(probe);
+                                        fields.push(vec![
+                                            Seg::new("provider ", Tone::Dim),
+                                            Seg::new(prov, prov_tone),
+                                        ]);
+                                    }
+                                }
+                                let (listen, listen_tone) =
+                                    net_magpie_listen_cell(Some(st), magpie_settings, &h.alias);
+                                fields.push(vec![
+                                    Seg::new("listen ", Tone::Dim),
+                                    Seg::new(listen, listen_tone),
+                                ]);
+                                let (reach, reach_tone) = net_magpie_reach_cell(Some(st));
+                                fields.push(vec![
+                                    Seg::new("reach ", Tone::Dim),
+                                    Seg::new(reach, reach_tone),
+                                ]);
+                                if let Some(at) = &st.remote.checked_at {
+                                    fields.push(vec![
+                                        Seg::new("checked ", Tone::Dim),
+                                        Seg::new(at.clone(), Tone::Dim),
+                                    ]);
+                                }
+                                lines.extend(wrap_net_fields(fields, width));
+                            }
+                            net_magpie_notes(st, magpie_settings, &h.alias, width, &mut lines);
+                        }
+                    }
+                }
+                if selected == Some(row_idx) {
+                    for line in &mut lines[start..] {
+                        if !line.segs.is_empty() {
+                            set_highlight(line, true);
+                        }
+                    }
+                    selected_span = Some((start, lines.len()));
+                }
+            }
+        }
+    } else if cfg.filter.is_some() || !cfg.exclude.is_empty() {
+        let what = match (&cfg.filter, cfg.exclude.is_empty()) {
+            (Some(p), _) => format!("no host matches \"{p}\""),
+            (None, false) => "every host is excluded".to_string(),
+            (None, true) => String::new(),
+        };
+        if !what.is_empty() {
+            lines.push(StyledLine {
+                segs: vec![Seg::new(what, Tone::Dim)],
+                ..StyledLine::new()
+            });
+        }
+    }
+    NetView {
+        lines,
+        selected: selected_span,
+    }
+}
+
 // All views share one render entry point; the context is explicit rather than
 // hidden in a struct because every caller already has these values.
 #[allow(clippy::too_many_arguments)]
@@ -3087,17 +3112,22 @@ pub fn build(
         }
         crate::model::View::Data => build_data(hosts, cfg, roles, width),
         crate::model::View::Free => build_free(hosts, cfg, width, stable, total_mib),
-        crate::model::View::Reserve => build_reserve(hosts, cfg, roles, width, stable, total_mib),
-        crate::model::View::When => build_when(hosts, cfg, roles, width, total_mib),
+        crate::model::View::Net => build_net(hosts, cfg, width),
+        crate::model::View::Agent => crate::agent_ui::build_agent(hosts, cfg, width),
     };
     // A filter that hides everything would otherwise render as an empty
     // screen with no explanation.
     let filtered = cfg.filter.is_some() || !cfg.exclude.is_empty();
     let any_visible = hosts.iter().any(|h| {
         host_visible(h, &cfg.filter, &cfg.exclude)
-            && (h.online || (h.tried && offline_enabled(cfg)))
+            && (matches!(view, crate::model::View::Net | crate::model::View::Agent)
+                || h.online
+                || (h.tried && offline_enabled(cfg)))
     });
-    if filtered && !any_visible {
+    if !matches!(view, crate::model::View::Net | crate::model::View::Agent)
+        && filtered
+        && !any_visible
+    {
         let what = match (&cfg.filter, cfg.exclude.is_empty()) {
             (Some(p), _) => format!("no host matches \"{p}\""),
             (None, false) => "every host is excluded".to_string(),
@@ -3130,6 +3160,25 @@ pub fn color_legend() -> StyledLine {
     l
 }
 
+/// Meaning of the detailed `net` statuses (shared by both channels).
+pub fn proxy_legend() -> StyledLine {
+    let mut l = StyledLine::new();
+    l.push(Seg::new("legend  ", Tone::Dim));
+    l.push(Seg::new("✓", Tone::Green));
+    l.push(Seg::new(" usable  ", Tone::Dim));
+    l.push(Seg::new("!", Tone::Yellow));
+    l.push(Seg::new(" warning / partial  ", Tone::Dim));
+    l.push(Seg::new("✗", Tone::Red));
+    l.push(Seg::new(" failed  ", Tone::Dim));
+    l.push(Seg::new("?", Tone::Dim));
+    l.push(Seg::new(" unchecked  ", Tone::Dim));
+    l.push(Seg::new("off", Tone::Dim));
+    l.push(Seg::new(" stopped  ", Tone::Dim));
+    l.push(Seg::new("–", Tone::Dim));
+    l.push(Seg::new(" no service", Tone::Dim));
+    l
+}
+
 pub fn to_ansi(line: &StyledLine, color: bool) -> String {
     let mut out = String::new();
     for s in &line.segs {
@@ -3156,6 +3205,7 @@ pub fn to_ansi(line: &StyledLine, color: bool) -> String {
 mod tests {
     use super::*;
     use crate::cli::Config;
+    use crate::proxy::{LocalService, LocalStatus, Reach};
 
     fn text(l: &StyledLine) -> String {
         l.segs.iter().map(|s| s.text.as_str()).collect()
@@ -3182,7 +3232,7 @@ mod tests {
     #[test]
     fn stable_card_marker_is_a_shape_cue_without_moving_columns() {
         let h = host("h", &[40960]);
-        let mut line = card_line(&h.gpus[0], 140, false);
+        let mut line = card_line(&h.gpus[0], 140);
         let before = text(&line);
         set_highlight(&mut line, true);
         let after = text(&line);
@@ -3284,173 +3334,6 @@ mod tests {
     }
 
     #[test]
-    fn reserve_view_shows_bookable_memory_rules_and_booking() {
-        use crate::model::{HpcData, HpcGpu, HpcReservation, HpcRules, Need};
-
-        let mut h = host("gpu-a", &[81920, 40960]);
-        h.gpus[0].bookable_mib = Some(80 * 1024);
-        h.gpus[0].bookable_now_mib = Some(80 * 1024);
-        h.gpus[0].capacity_mib = 80 * 1024;
-        h.gpus[1].bookable_mib = Some(0);
-        h.gpus[1].bookable_now_mib = Some(24 * 1024);
-        h.gpus[1].capacity_mib = 80 * 1024;
-        h.gpus[1].reserved_mib = 80 * 1024;
-        h.gpus[1].reservation_required = true;
-        h.gpus[1].min_reserve_mib = 40 * 1024;
-        h.hpc = Some(HpcData {
-            user: "alice".into(),
-            rules: HpcRules {
-                required: vec![1],
-                no_reservation: vec![0],
-                max_gpus_without_auth: 2,
-                min_mem: vec![(vec![1], 40)],
-                ..Default::default()
-            },
-            gpus: vec![
-                HpcGpu {
-                    index: 0,
-                    capacity_gb: 80,
-                    available_gb: 80,
-                    free_mem_mib: 81920,
-                    ..Default::default()
-                },
-                HpcGpu {
-                    index: 1,
-                    capacity_gb: 80,
-                    available_gb: 24,
-                    reserved_peak_gb: 80,
-                    needs_reservation: true,
-                    used_mem_mib: 40960,
-                    free_mem_mib: 40960,
-                },
-            ],
-            window: Some("+1h/4h".into()),
-            window_start: "2026-01-01T10:00:00+08:00".into(),
-            window_end: "2026-01-01T14:00:00+08:00".into(),
-            window_gpus: vec![
-                HpcGpu {
-                    index: 0,
-                    capacity_gb: 80,
-                    available_gb: 80,
-                    ..Default::default()
-                },
-                HpcGpu {
-                    index: 1,
-                    capacity_gb: 80,
-                    available_gb: 0,
-                    reserved_peak_gb: 80,
-                    needs_reservation: true,
-                    ..Default::default()
-                },
-            ],
-            bookings: vec![HpcReservation {
-                id: 7,
-                gpu: 1,
-                memory_gb: 80,
-                start: "2026-01-01T00:00:00+08:00".into(),
-                end: "2026-01-02T00:00:00+08:00".into(),
-                reason: "training".into(),
-                state: "active".into(),
-                user: "bob".into(),
-            }],
-            windows: Vec::new(),
-            processes: Vec::new(),
-        });
-        let cfg = Config {
-            need: Some(Need {
-                cards: 1,
-                free_mib: 80 * 1024,
-            }),
-            ..Config::default()
-        };
-        let roles = Roles::load(std::path::Path::new("/nonexistent-roles"));
-        let lines = build_reserve(&[h], &cfg, &roles, 140, &HashSet::new(), 0);
-        let all: String = lines.iter().map(|l| text(l) + "\n").collect();
-        assert!(all.contains("BOOKABLE (window)"), "{all}");
-        assert!(all.contains("window +1h/4h"), "{all}");
-        assert!(all.contains("min 40G per reservation on GPU 1"), "{all}");
-        // GPU1 is empty on hardware but fully reserved for the window.
-        assert!(all.contains("window full"), "{all}");
-        assert!(all.contains("other bookings"), "{all}");
-        assert!(all.contains("training"), "{all}");
-        // GPU0 needs no booking, so the suggestion is to run directly.
-        assert!(all.contains("no reservation needed for"), "{all}");
-        assert!(!all.contains("hpc reserve --gpu 1"), "{all}");
-    }
-
-    #[test]
-    fn when_view_reports_the_earliest_legal_window() {
-        use crate::model::{HpcData, HpcGpu, HpcRules, HpcWindow, Need};
-
-        let mut h = host("gpu-a", &[81920, 81920]);
-        let gpu = |index, available_gb, needs_reservation| HpcGpu {
-            index,
-            capacity_gb: 80,
-            available_gb,
-            needs_reservation,
-            ..Default::default()
-        };
-        let window = |start: &str, end: &str, g0: i64, g1: i64| HpcWindow {
-            start: start.into(),
-            end: end.into(),
-            gpus: vec![gpu(0, g0, false), gpu(1, g1, true)],
-        };
-        h.hpc = Some(HpcData {
-            user: "alice".into(),
-            rules: HpcRules {
-                required: vec![1],
-                no_reservation: vec![0],
-                min_mem: vec![(vec![1], 40)],
-                ..Default::default()
-            },
-            windows: vec![
-                // Too little room on GPU0, and GPU1's 25G is below the floor.
-                window(
-                    "2026-01-01T20:30:00+08:00",
-                    "2026-01-02T00:30:00+08:00",
-                    10,
-                    25,
-                ),
-                // The first window that can legally take 40G.
-                window(
-                    "2026-01-01T22:30:00+08:00",
-                    "2026-01-02T02:30:00+08:00",
-                    80,
-                    0,
-                ),
-                window(
-                    "2026-01-02T00:30:00+08:00",
-                    "2026-01-02T04:30:00+08:00",
-                    80,
-                    80,
-                ),
-            ],
-            ..Default::default()
-        });
-        let cfg = Config {
-            need: Some(Need {
-                cards: 1,
-                free_mib: 40 * 1024,
-            }),
-            ..Config::default()
-        };
-        let roles = Roles::load(std::path::Path::new("/nonexistent-roles"));
-        let lines = build_when(&[h], &cfg, &roles, 140, 0);
-        let all: String = lines.iter().map(|l| text(l) + "\n").collect();
-        assert!(all.contains("when  3 windows"), "{all}");
-        assert!(all.contains("earliest  +2h30m"), "{all}");
-        assert!(all.contains("fits GPU0"), "{all}");
-        assert!(
-            all.contains("no reservation needed: run directly on GPU0"),
-            "{all}"
-        );
-        // The blocking reason on the first window names the floor.
-        assert!(all.contains("GPU1 25G < floor 40G"), "{all}");
-        // Only the earliest fit is starred.
-        assert_eq!(all.matches('*').count(), 1, "{all}");
-    }
-
-    #[test]
     fn free_view_puts_idle_before_busy_with_more_vram() {
         let mut busy = host("busy", &[61440]);
         busy.gpus[0].util = 95;
@@ -3489,7 +3372,7 @@ mod tests {
         card.gpus[0].util = 0;
         // The all/gpu table keeps its rows word-free; STATE lives only in the
         // free ranking, and colour meaning is explained in the footer legend.
-        let line = text(&card_line(&card.gpus[0], 140, false));
+        let line = text(&card_line(&card.gpus[0], 140));
         assert!(!line.contains("full"), "{line}");
         assert!(!line.contains("idle"), "{line}");
     }
@@ -3726,5 +3609,517 @@ mod tests {
         assert!(rows[1].starts_with("big") && rows[1].contains("2×40G"));
         assert!(!rows[1].contains("short"));
         assert!(rows[2].starts_with("small") && rows[2].contains("2×20G short 40G"));
+    }
+
+    fn proxy_local(alias: &str, status: LocalStatus) -> LocalService {
+        use crate::proxy::Forward;
+        LocalService {
+            status,
+            label: format!("local.remote-state.proxy.{alias}"),
+            plist: None,
+            pid: (status == LocalStatus::Running).then_some(42),
+            program: None,
+            forward: (status != LocalStatus::Missing).then(|| Forward {
+                raw: "127.0.0.1:27894:127.0.0.1:7897".into(),
+                bind: "127.0.0.1".into(),
+                port: 27894,
+                upstream: "127.0.0.1:7897".into(),
+            }),
+            stdout: None,
+            stderr: None,
+            parse_error: None,
+            last_error: None,
+        }
+    }
+
+    fn proxy_ok(alias: &str) -> ProxyState {
+        use crate::proxy::{Listener, RemoteProbe};
+        let mut st = ProxyState::new(proxy_local(alias, LocalStatus::Running));
+        st.remote.last = Some(RemoteProbe {
+            ssh_error: None,
+            env_present: true,
+            env_port: Some(27894),
+            listeners: vec![Listener {
+                port: 27894,
+                addr: "127.0.0.1".into(),
+            }],
+            reach: Reach::Ok {
+                code: 204,
+                latency_ms: 14,
+            },
+        });
+        st.remote.checked_at = Some("12:00:00".into());
+        st
+    }
+
+    fn proxy_badge(line: &StyledLine) -> Option<(String, Tone)> {
+        let i = line.segs.iter().position(|s| s.text == " · proxy ")?;
+        line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone))
+    }
+
+    #[test]
+    fn compact_proxy_badge_shows_only_normal_or_not() {
+        let cfg = Config::default();
+        let roles = Roles::load(std::path::Path::new("/nonexistent"));
+        let build = |state: Option<ProxyState>| {
+            let mut h = host("alpha", &[40960]);
+            h.info = Some(crate::model::HostInfo {
+                hostname: "alpha.example".into(),
+                nproc: 8,
+                load: [0.1, 0.0, 0.0],
+                ..Default::default()
+            });
+            h.proxy = state;
+            let line = host_heading(&h, &cfg, &roles, false, 200, 0)
+                .into_iter()
+                .next()
+                .unwrap();
+            let shown = text(&line);
+            assert!(
+                shown.find("idle").unwrap() < shown.find("proxy").unwrap(),
+                "{shown}"
+            );
+            assert!(
+                shown.find("proxy").unwrap() < shown.find("alpha.example").unwrap(),
+                "{shown}"
+            );
+            proxy_badge(&line).unwrap()
+        };
+
+        assert_eq!(build(Some(proxy_ok("alpha"))), ("✓".into(), Tone::Green));
+        let mut timeout = proxy_ok("alpha");
+        timeout.remote.last.as_mut().unwrap().reach = Reach::Timeout;
+        assert_eq!(build(Some(timeout)), ("✗".into(), Tone::Red));
+        // A configuration warning is a yellow partial state, not a hard fail.
+        let mut exposed = proxy_ok("alpha");
+        exposed.remote.last.as_mut().unwrap().listeners[0].addr = "0.0.0.0".into();
+        assert_eq!(build(Some(exposed)), ("!".into(), Tone::Yellow));
+        assert_eq!(
+            build(Some(ProxyState::new(proxy_local(
+                "alpha",
+                LocalStatus::Running
+            )))),
+            ("…".into(), Tone::Dim)
+        );
+        assert_eq!(
+            build(Some(ProxyState::new(proxy_local(
+                "alpha",
+                LocalStatus::Stopped
+            )))),
+            ("–".into(), Tone::Dim)
+        );
+        assert_eq!(
+            build(Some(ProxyState::new(proxy_local(
+                "alpha",
+                LocalStatus::Missing
+            )))),
+            ("–".into(), Tone::Dim)
+        );
+    }
+
+    #[test]
+    fn net_view_treats_stopped_launchagent_with_working_tunnel_as_usable() {
+        let cfg = Config::default();
+        let mut h = host("old-tunnel", &[40960]);
+        let mut st = proxy_ok("old-tunnel");
+        st.local.status = LocalStatus::Stopped;
+        st.local.pid = None;
+        st.local.last_error = Some("remote port forwarding failed for listen port 27894".into());
+        assert_eq!(st.health(&cfg.local.proxy), crate::proxy::Health::Ok);
+        h.proxy = Some(st);
+
+        let wide: String = build_net(&[h.clone()], &cfg, 140)
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide.lines().any(|l| l.starts_with("▌ old-tunnel")),
+            "{wide}"
+        );
+        assert!(
+            wide.lines().any(|l| {
+                l.contains("proxy ✓") && l.contains("stopped") && l.contains("ok 204 14ms")
+            }),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("! last launch error: remote port forwarding failed"),
+            "{wide}"
+        );
+
+        let narrow: String = build_net(&[h], &cfg, 60)
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(narrow.contains("proxy ✓  stopped"), "{narrow}");
+        assert!(narrow.contains("reach ok 204 14ms"), "{narrow}");
+        assert!(narrow.contains("checked 12:00:00"), "{narrow}");
+    }
+
+    #[test]
+    fn net_view_shows_full_diagnostics_and_warnings() {
+        use crate::proxy::{Listener, ProxyState};
+        let cfg = Config::default();
+
+        let mut ok = host("ok-host", &[40960]);
+        ok.proxy = Some(proxy_ok("ok-host"));
+        let mut warn = host("warn-host", &[40960]);
+        let mut exposed = proxy_ok("warn-host");
+        exposed.remote.last.as_mut().unwrap().listeners = vec![Listener {
+            port: 27894,
+            addr: "0.0.0.0".into(),
+        }];
+        warn.proxy = Some(exposed);
+        let mut fail = host("fail-host", &[40960]);
+        let mut timeout = proxy_ok("fail-host");
+        timeout.remote.last.as_mut().unwrap().reach = Reach::Timeout;
+        fail.proxy = Some(timeout);
+        let mut stopped = host("stopped-host", &[40960]);
+        stopped.proxy = Some(ProxyState::new(proxy_local(
+            "stopped-host",
+            LocalStatus::Stopped,
+        )));
+        let mut none = host("none-host", &[40960]);
+        none.proxy = Some(ProxyState::new(proxy_local(
+            "none-host",
+            LocalStatus::Missing,
+        )));
+
+        let hosts = [ok, warn, fail, stopped, none];
+        let lines = build_net(&hosts, &cfg, 140);
+        let rows: Vec<String> = lines.iter().map(text).collect();
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("CHANNEL") && joined.contains("SERVICE") && joined.contains("REACH"),
+            "{joined}"
+        );
+        for alias in [
+            "ok-host",
+            "warn-host",
+            "fail-host",
+            "stopped-host",
+            "none-host",
+        ] {
+            assert_eq!(
+                rows.iter().filter(|l| l.contains(alias)).count(),
+                1,
+                "{alias} should appear once as its host heading:
+{joined}"
+            );
+        }
+        assert!(joined.contains("27894→127.0.0.1:7897"), "{joined}");
+        assert!(
+            joined.contains("ok 204 14ms") && joined.contains("12:00:00"),
+            "{joined}"
+        );
+        assert!(joined.contains("0.0.0.0:27894"), "{joined}");
+        assert!(
+            joined.contains("! listener exposed on 0.0.0.0:27894"),
+            "{joined}"
+        );
+        assert!(joined.contains("timeout"), "{joined}");
+        assert!(joined.contains("stopped"), "{joined}");
+        assert!(joined.contains("none"), "{joined}");
+
+        // Narrow terminals fall back to a readable per-host block.
+        let narrow: Vec<String> = build_net(&hosts, &cfg, 60).iter().map(text).collect();
+        let narrow = narrow.join("\n");
+        assert!(
+            narrow.contains("proxy ✓") && narrow.contains("proxy ✗"),
+            "{narrow}"
+        );
+        assert!(narrow.contains("proxy !"), "{narrow}");
+        assert!(narrow.contains("proxy off"), "{narrow}");
+        assert!(narrow.contains("proxy –"), "{narrow}");
+        assert!(narrow.contains("proxy ✓  running  pid 42"), "{narrow}");
+        assert!(narrow.contains("tunnel 27894→127.0.0.1:7897"), "{narrow}");
+        assert!(narrow.contains("env :27894"), "{narrow}");
+        assert!(narrow.contains("listen 127.0.0.1:27894"), "{narrow}");
+        assert!(narrow.contains("reach ok 204 14ms"), "{narrow}");
+        assert!(narrow.contains("checked 12:00:00"), "{narrow}");
+    }
+
+    #[test]
+    fn net_filter_does_not_treat_unprobed_hosts_as_hidden() {
+        let cfg = Config {
+            filter: Some("offline".into()),
+            ..Config::default()
+        };
+        let mut h = Host::new("offline-host".into());
+        h.proxy = Some(ProxyState::new(proxy_local(
+            "offline-host",
+            LocalStatus::Missing,
+        )));
+        let lines = build(
+            crate::model::View::Net,
+            &[h],
+            &cfg,
+            &Roles::load(std::path::Path::new("/nonexistent")),
+            140,
+            false,
+            &HashSet::new(),
+            0,
+        );
+        let joined: String = lines.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("offline-host"), "{joined}");
+        assert!(!joined.contains("no host matches"), "{joined}");
+    }
+
+    #[test]
+    fn net_selection_marks_the_whole_host_block() {
+        let cfg = Config::default();
+        let mut a = host("alpha", &[40960]);
+        let mut st = proxy_ok("alpha");
+        st.remote.last.as_mut().unwrap().listeners = vec![crate::proxy::Listener {
+            port: 27894,
+            addr: "0.0.0.0".into(),
+        }];
+        a.proxy = Some(st);
+        let mut b = host("beta", &[40960]);
+        b.proxy = Some(ProxyState::new(proxy_local("beta", LocalStatus::Missing)));
+
+        let view = build_net_view(&[a.clone(), b.clone()], &cfg, 140, Some(0));
+        let (start, end) = view.selected.unwrap();
+        assert!(end > start + 1, "expected row plus warning note");
+        for line in &view.lines[start..end] {
+            assert!(line.highlight, "{:?}", text(line));
+            assert!(text(line).starts_with("▸ "), "{:?}", text(line));
+        }
+        assert!(view.lines[0].segs.iter().any(|s| s.text.contains("local")));
+        let header = view
+            .lines
+            .iter()
+            .find(|l| l.segs.iter().any(|s| s.text.contains("CHANNEL")))
+            .expect("table header");
+        assert!(!header.highlight);
+        let heading = view
+            .lines
+            .iter()
+            .find(|l| text(l).starts_with("▌ alpha"))
+            .expect("host heading");
+        assert!(
+            !heading.highlight,
+            "selection is the channel card, not the host heading"
+        );
+
+        let narrow = build_net_view(&[a, b], &cfg, 60, Some(2));
+        let (start, end) = narrow.selected.unwrap();
+        assert!(end > start);
+        for line in &narrow.lines[start..end] {
+            assert!(line.highlight, "{:?}", text(line));
+            assert!(text(line).starts_with("▸ "), "{:?}", text(line));
+        }
+    }
+
+    fn magpie_local(alias: &str, status: LocalStatus) -> LocalService {
+        use crate::proxy::Forward;
+        LocalService {
+            status,
+            label: format!("local.remote-state.magpie.{alias}"),
+            plist: None,
+            pid: (status == LocalStatus::Running).then_some(43),
+            program: None,
+            forward: (status != LocalStatus::Missing).then(|| Forward {
+                raw: "127.0.0.1:34250:127.0.0.1:3425".into(),
+                bind: "127.0.0.1".into(),
+                port: 34250,
+                upstream: "127.0.0.1:3425".into(),
+            }),
+            stdout: None,
+            stderr: None,
+            parse_error: None,
+            last_error: None,
+        }
+    }
+
+    fn magpie_probe() -> MagpieProbe {
+        MagpieProbe {
+            ssh_error: None,
+            listeners: vec![Listener {
+                port: 34250,
+                addr: "127.0.0.1".into(),
+            }],
+            reach: Reach::Ok {
+                code: 200,
+                latency_ms: 6,
+            },
+            installed: true,
+            running: true,
+            version: Some("0.1.6776".into()),
+            provider: ProviderCheck::Points,
+        }
+    }
+
+    fn magpie_ok(alias: &str) -> MagpieState {
+        let mut st = MagpieState::new(magpie_local(alias, LocalStatus::Running));
+        st.remote.last = Some(magpie_probe());
+        st.remote.checked_at = Some("12:00:00".into());
+        st
+    }
+
+    fn magpie_badge(line: &StyledLine) -> Option<(String, Tone)> {
+        let i = line.segs.iter().position(|s| s.text == " · magpie ")?;
+        line.segs.get(i + 1).map(|s| (s.text.clone(), s.tone))
+    }
+
+    #[test]
+    fn compact_magpie_badge_uses_shared_glyph_semantics() {
+        let cfg = Config::default();
+        let roles = Roles::load(std::path::Path::new("/nonexistent"));
+        let build = |state: Option<MagpieState>| {
+            let mut h = host("alpha", &[40960]);
+            h.info = Some(crate::model::HostInfo {
+                hostname: "alpha.example".into(),
+                nproc: 8,
+                load: [0.1, 0.0, 0.0],
+                ..Default::default()
+            });
+            h.proxy = Some(proxy_ok("alpha"));
+            h.magpie = state;
+            let line = host_heading(&h, &cfg, &roles, false, 200, 0)
+                .into_iter()
+                .next()
+                .unwrap();
+            let shown = text(&line);
+            assert!(
+                shown.find("proxy").unwrap() < shown.find("magpie").unwrap(),
+                "{shown}"
+            );
+            assert!(
+                shown.find("magpie").unwrap() < shown.find("alpha.example").unwrap(),
+                "{shown}"
+            );
+            (magpie_badge(&line).unwrap(), proxy_badge(&line).unwrap())
+        };
+
+        let (m, p) = build(Some(magpie_ok("alpha")));
+        assert_eq!(m, ("✓".into(), Tone::Green));
+        assert_eq!(p, ("✓".into(), Tone::Green));
+
+        // Tunnel reachable but remote Magpie not ready -> yellow partial.
+        let mut not_ready = magpie_ok("alpha");
+        not_ready.remote.last.as_mut().unwrap().running = false;
+        let (m, _) = build(Some(not_ready));
+        assert_eq!(m, ("!".into(), Tone::Yellow));
+
+        // Tunnel reach failed -> red.
+        let mut failed = magpie_ok("alpha");
+        failed.remote.last.as_mut().unwrap().reach = Reach::Timeout;
+        let (m, _) = build(Some(failed));
+        assert_eq!(m, ("✗".into(), Tone::Red));
+
+        // No installed service -> dim dash.
+        let (m, _) = build(Some(MagpieState::new(magpie_local(
+            "alpha",
+            LocalStatus::Missing,
+        ))));
+        assert_eq!(m, ("–".into(), Tone::Dim));
+
+        // No magpie state at all -> no badge.
+        let mut h = host("alpha", &[40960]);
+        h.proxy = Some(proxy_ok("alpha"));
+        let line = host_heading(&h, &cfg, &roles, false, 200, 0)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(magpie_badge(&line).is_none());
+    }
+
+    #[test]
+    fn net_view_shows_local_gateways_both_channels_and_magpie_readiness() {
+        let cfg = Config {
+            net_gateways: crate::magpie::LocalGateways {
+                checked: true,
+                proxy: crate::magpie::LocalGatewayCheck {
+                    ok: true,
+                    detail: String::new(),
+                },
+                magpie: crate::magpie::LocalGatewayCheck {
+                    ok: true,
+                    detail: "0.1.6776".into(),
+                },
+            },
+            ..Config::default()
+        };
+        let mut h = host("alpha", &[40960]);
+        h.proxy = Some(proxy_ok("alpha"));
+        h.magpie = Some(magpie_ok("alpha"));
+
+        let wide: Vec<String> = build_net(&[h.clone()], &cfg, 140)
+            .iter()
+            .map(text)
+            .collect();
+        let joined = wide.join("\n");
+        assert!(
+            wide[0].contains("local  proxy 127.0.0.1:7897 ✓")
+                && wide[0].contains("magpie 127.0.0.1:3425 ✓ 0.1.6776"),
+            "{joined}"
+        );
+        assert!(
+            wide.iter()
+                .any(|l| l.contains("CHANNEL") && l.contains("SERVICE") && l.contains("REMOTE")),
+            "{joined}"
+        );
+        assert_eq!(
+            wide.iter().filter(|l| l.contains("alpha")).count(),
+            1,
+            "host name should appear once as the heading:
+{joined}"
+        );
+        assert!(
+            wide.iter().any(|l| { l.starts_with("▌ alpha") }),
+            "{joined}"
+        );
+        assert!(
+            wide.iter()
+                .any(|l| { l.contains("proxy ✓") && l.contains("27894→127.0.0.1:7897") }),
+            "{joined}"
+        );
+        assert!(
+            wide.iter().any(|l| {
+                l.contains("magpie ✓")
+                    && l.contains("34250→127.0.0.1:3425")
+                    && l.contains("0.1.6776")
+                    && l.contains("ok 200 6ms")
+            }),
+            "{joined}"
+        );
+
+        let narrow: Vec<String> = build_net(&[h.clone()], &cfg, 60).iter().map(text).collect();
+        let narrow = narrow.join("\n");
+        assert!(narrow.contains("proxy ✓"), "{narrow}");
+        assert!(narrow.contains("magpie ✓"), "{narrow}");
+        assert!(narrow.contains("tunnel 34250→127.0.0.1:3425"), "{narrow}");
+        assert!(narrow.contains("provider mac → tunnel"), "{narrow}");
+        assert!(narrow.contains("reach ok 200 6ms"), "{narrow}");
+
+        // Warning case: tunnel reachable, remote Magpie not running.
+        let mut partial = magpie_ok("alpha");
+        partial.remote.last.as_mut().unwrap().running = false;
+        h.magpie = Some(partial);
+        let lines: Vec<String> = build_net(&[h.clone()], &cfg, 140)
+            .iter()
+            .map(text)
+            .collect();
+        let joined = lines.join("\n");
+        assert!(joined.contains("stopped"), "{joined}");
+        assert!(
+            joined.contains("! remote magpie is not running"),
+            "{joined}"
+        );
+
+        // Selection row 1 is the magpie row of the first host.
+        let view = build_net_view(&[h], &cfg, 140, Some(1));
+        let (start, end) = view.selected.unwrap();
+        assert!(end > start);
+        assert!(view.lines[start].highlight);
+        assert!(text(&view.lines[start]).starts_with("▸ "));
+        assert!(text(&view.lines[start]).contains("magpie"));
+        for line in &view.lines[start..end] {
+            assert!(line.highlight);
+            assert!(text(line).starts_with("▸ "));
+        }
     }
 }

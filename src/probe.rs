@@ -8,10 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::model::{
-    fnum, num, Fs, Gpu, HostInfo, HpcData, HpcGpu, HpcProcess, HpcReservation, HpcRules, HpcWindow,
-    Proc,
-};
+use crate::model::{fnum, num, Fs, Gpu, HostInfo, Proc};
 
 pub const PROBE: &str = r#"#!/bin/sh
 # remote-state read-only probe. Emits tab-separated typed records.
@@ -163,28 +160,6 @@ if [ "${RS_GPU:-1}" = "1" ] && command -v tegrastats >/dev/null 2>&1; then
     fi
 fi
 
-# Read-only reservation queries. Only hosts named by the local display config
-# set RS_HPC=1, so a coincidental `hpc` binary elsewhere is never called.
-if [ "${RS_HPC:-0}" = "1" ] && command -v hpc >/dev/null 2>&1; then
-    info=$(run_limited 3 hpc info 2>/dev/null | tr -d '\r\n')
-    [ -n "$info" ] && printf 'R\tinfo\t%s\n' "$info"
-    # A planning scan only needs rules + the requested windows; owners and
-    # bookings would cost two extra daemon calls per probe for nothing.
-    if [ "${RS_HPC_EXTRA:-1}" = "1" ]; then
-        status=$(run_limited 3 hpc status 2>/dev/null | tr -d '\r\n')
-        [ -n "$status" ] && printf 'R\tstatus\t%s\n' "$status"
-        list=$(run_limited 3 hpc list --all --active 2>/dev/null | tr -d '\r\n')
-        [ -n "$list" ] && printf 'R\tlist\t%s\n' "$list"
-    fi
-    for w in ${RS_HPC_WINDOWS:-}; do
-        hpc_start=${w%%/*}
-        hpc_duration=${w##*/}
-        avail=$(run_limited 3 hpc avail --start "$hpc_start" \
-            --duration "$hpc_duration" 2>/dev/null | tr -d '\r\n')
-        [ -n "$avail" ] && printf 'R\tavail\t%s\n' "$avail"
-    done
-fi
-
 # Disk stats change slowly; the client asks for them on a longer interval.
 if [ "${RS_DISK:-1}" = "1" ] && [ -r /proc/mounts ]; then
     while read -r src mnt fst opts rest; do
@@ -225,14 +200,6 @@ pub struct SshOpts {
     pub gpu: bool,
     pub procs: bool,
     pub mem: bool,
-    /// Hosts with a read-only reservation backend and optional window.
-    pub reservations: Vec<crate::local::Reservation>,
-    /// Explicit windows (`+start/duration`) to query for every backend host.
-    /// Empty means "use the window from the local reservation directive".
-    pub hpc_windows: Vec<String>,
-    /// Ask for `hpc status` and `hpc list` too (owners, bookings). The
-    /// planning view turns this off: it is one snapshot and needs neither.
-    pub hpc_extra: bool,
 }
 
 impl SshOpts {
@@ -291,8 +258,6 @@ pub struct Outcome {
     pub gpus: Vec<Gpu>,
     pub procs: Vec<Proc>,
     pub fs: Vec<Fs>,
-    /// Reservation-backend snapshot when the host answered `hpc` queries.
-    pub hpc: Option<HpcData>,
     pub disk_fetched: bool,
     /// End-to-end probe time, including connection setup and the remote script.
     pub probe_ms: u64,
@@ -350,35 +315,15 @@ fn retryable_ssh_error(stderr: &str, elapsed: Duration) -> bool {
 
 fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
     let started = Instant::now();
-    let reservation = opts
-        .reservations
-        .iter()
-        .find(|r| r.host.eq_ignore_ascii_case(alias));
-    // Explicit scan windows win; otherwise the configured single window is the
-    // only thing asked about. Values were validated to `[+0-9hmd/]`, so they
-    // are safe in the shell word list.
-    let mut windows: Vec<String> = if opts.hpc_windows.is_empty() {
-        reservation
-            .and_then(|r| r.window.clone())
-            .into_iter()
-            .collect()
-    } else {
-        opts.hpc_windows.clone()
-    };
-    windows.retain(|w| crate::local::valid_window(w));
-    let windows = windows.join(" ");
     let mut cmd = Command::new(&opts.ssh);
     cmd.args(opts.args())
         .arg(alias)
         .arg(format!(
-            "RS_DISK={} RS_GPU={} RS_PROCS={} RS_MEM={} RS_HPC={} RS_HPC_EXTRA={} RS_HPC_WINDOWS='{}' sh -s",
+            "RS_DISK={} RS_GPU={} RS_PROCS={} RS_MEM={} sh -s",
             if disk { 1 } else { 0 },
             if opts.gpu { 1 } else { 0 },
             if opts.procs { 1 } else { 0 },
             if opts.mem { 1 } else { 0 },
-            if reservation.is_some() { 1 } else { 0 },
-            if opts.hpc_extra { 1 } else { 0 },
-            windows,
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -457,11 +402,6 @@ fn run_once(alias: &str, opts: &SshOpts, disk: bool) -> Outcome {
     let text = String::from_utf8_lossy(&out);
     let mut outcome = parse(&text);
     outcome.online = true;
-    if opts.hpc_windows.is_empty() {
-        if let (Some(hpc), Some(r)) = (outcome.hpc.as_mut(), reservation) {
-            hpc.window = r.window.clone();
-        }
-    }
     outcome.disk_fetched = disk;
     outcome.probe_ms = started.elapsed().as_millis() as u64;
     outcome
@@ -516,8 +456,6 @@ pub fn parse(text: &str) -> Outcome {
     let mut fs: Vec<Fs> = Vec::new();
     let mut gpu_by_uuid: HashMap<String, i64> = HashMap::new();
     let mut docker_names: HashMap<String, String> = HashMap::new();
-    let mut hpc_raw: HashMap<String, serde_json::Value> = HashMap::new();
-    let mut hpc_windows: Vec<serde_json::Value> = Vec::new();
 
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -545,7 +483,6 @@ pub fn parse(text: &str) -> Outcome {
                     temp: num(f[6]),
                     power: fnum(f[7]),
                     shared: false,
-                    ..Default::default()
                 });
             }
             Some("J") if f.len() >= 8 => {
@@ -562,7 +499,6 @@ pub fn parse(text: &str) -> Outcome {
                     temp: num(f[6]),
                     power: fnum(f[7]) / 1000.0,
                     shared: true,
-                    ..Default::default()
                 });
             }
             Some("U") if f.len() >= 3 => {
@@ -587,15 +523,6 @@ pub fn parse(text: &str) -> Outcome {
                     container_id,
                     container: "-".into(),
                 });
-            }
-            Some("R") if f.len() >= 3 => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(f[2]) {
-                    if f[1] == "avail" {
-                        hpc_windows.push(v);
-                    } else {
-                        hpc_raw.insert(clean(f[1]), v);
-                    }
-                }
             }
             Some("F") if f.len() >= 7 => {
                 fs.push(Fs {
@@ -628,19 +555,6 @@ pub fn parse(text: &str) -> Outcome {
         }
     }
 
-    // Reservation backend: authoritative per-card availability and, when the
-    // configured host also answered `hpc status`, real owners behind containers.
-    if let Some(info) = hpc_raw.get("info") {
-        let hpc = build_hpc(
-            info,
-            hpc_raw.get("status"),
-            hpc_raw.get("list"),
-            &hpc_windows,
-        );
-        apply_hpc(&mut gpus, &mut procs, &hpc);
-        o.hpc = Some(hpc);
-    }
-
     // Keep one row per pid (highest memory) for compute apps.
     procs.sort_by_key(|p| Reverse(p.mem));
     let mut seen = std::collections::HashSet::new();
@@ -651,195 +565,6 @@ pub fn parse(text: &str) -> Outcome {
     o.procs = procs;
     o.fs = fs;
     o
-}
-
-fn j_i64(v: Option<&serde_json::Value>) -> i64 {
-    match v {
-        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(0),
-        Some(serde_json::Value::Bool(b)) => i64::from(*b),
-        _ => 0,
-    }
-}
-
-fn j_str(v: Option<&serde_json::Value>) -> String {
-    match v {
-        Some(serde_json::Value::String(s)) => clean(s),
-        Some(serde_json::Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn j_arr_i64(v: Option<&serde_json::Value>) -> Vec<i64> {
-    v.and_then(|v| v.as_array())
-        .map(|a| a.iter().map(|x| j_i64(Some(x))).collect())
-        .unwrap_or_default()
-}
-
-fn hpc_gpu(v: &serde_json::Value) -> HpcGpu {
-    HpcGpu {
-        index: j_i64(v.get("index")),
-        capacity_gb: j_i64(v.get("capacity_gb")),
-        available_gb: j_i64(v.get("available_gb")),
-        reserved_peak_gb: j_i64(v.get("reserved_peak_gb")),
-        needs_reservation: v
-            .get("needs_reservation")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
-        used_mem_mib: j_i64(v.get("used_mem_mib")),
-        free_mem_mib: j_i64(v.get("free_mem_mib")),
-    }
-}
-
-fn hpc_gpus(v: Option<&serde_json::Value>) -> Vec<HpcGpu> {
-    v.and_then(|v| v.get("gpus"))
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().map(hpc_gpu).collect())
-        .unwrap_or_default()
-}
-
-/// `{"gpus":[2,3],"min_gb":40}` -> `Some(([2,3], 40))`.
-fn hpc_rule(v: Option<&serde_json::Value>, gb_key: &str) -> Option<(Vec<i64>, i64)> {
-    let v = v?;
-    let gpus = j_arr_i64(v.get("gpus"));
-    let gb = j_i64(v.get(gb_key));
-    if gpus.is_empty() || gb <= 0 {
-        return None;
-    }
-    Some((gpus, gb))
-}
-
-fn build_hpc(
-    info: &serde_json::Value,
-    status: Option<&serde_json::Value>,
-    list: Option<&serde_json::Value>,
-    avails: &[serde_json::Value],
-) -> HpcData {
-    let mut rules = HpcRules {
-        required: j_arr_i64(info.get("reservation_required_gpus")),
-        no_reservation: j_arr_i64(info.get("no_reservation_needed_gpus")),
-        max_gpus_without_auth: j_i64(info.get("max_gpus_without_auth")),
-        grace_minutes: j_i64(info.get("grace_period_minutes")),
-        low_util_pct: j_i64(info.get("low_util_threshold_percent")),
-        low_util_window_min: j_i64(info.get("low_util_window_minutes")),
-        min_mem: Vec::new(),
-        max_mem: Vec::new(),
-    };
-    if let Some(r) = hpc_rule(info.get("min_reservation_memory"), "min_gb") {
-        rules.min_mem.push(r);
-    }
-    if let Some(r) = hpc_rule(info.get("max_reservation_memory"), "max_gb") {
-        rules.max_mem.push(r);
-    }
-
-    let mut bookings: Vec<HpcReservation> = list
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .map(|v| HpcReservation {
-                    id: j_i64(v.get("id")),
-                    gpu: j_i64(v.get("gpu_id")),
-                    memory_gb: j_i64(v.get("memory_gb")),
-                    start: j_str(v.get("start_time")),
-                    end: j_str(v.get("end_time")),
-                    reason: j_str(v.get("reason")),
-                    state: j_str(v.get("state")),
-                    user: j_str(v.get("user")),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    bookings.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
-
-    let mut processes: Vec<HpcProcess> = Vec::new();
-    if let Some(gpus) = status.and_then(|v| v.as_array()) {
-        for g in gpus {
-            let index = j_i64(g.get("index"));
-            if let Some(ps) = g.get("processes").and_then(|v| v.as_array()) {
-                for p in ps {
-                    let container = j_str(p.get("container_name"));
-                    let container = if container == "host" {
-                        String::new()
-                    } else {
-                        container
-                    };
-                    processes.push(HpcProcess {
-                        pid: j_i64(p.get("pid")),
-                        gpu: index,
-                        name: j_str(p.get("name")),
-                        user: j_str(p.get("user")),
-                        container_id: j_str(p.get("container_id")),
-                        container,
-                        mem_mib: j_i64(p.get("used_mem_mib")),
-                    });
-                }
-            }
-        }
-    }
-
-    let windows: Vec<HpcWindow> = avails
-        .iter()
-        .map(|v| HpcWindow {
-            start: j_str(v.get("start_time")),
-            end: j_str(v.get("end_time")),
-            gpus: hpc_gpus(Some(v)),
-        })
-        .collect();
-    // The single-window views (`all`/`gpu`/`reserve`) annotate with the first
-    // queried window; the planning view walks the whole list.
-    let first = windows.first();
-
-    HpcData {
-        user: j_str(info.get("user")),
-        rules,
-        gpus: hpc_gpus(Some(info)),
-        window_start: first.map(|w| w.start.clone()).unwrap_or_default(),
-        window_end: first.map(|w| w.end.clone()).unwrap_or_default(),
-        window_gpus: first.map(|w| w.gpus.clone()).unwrap_or_default(),
-        windows,
-        bookings,
-        processes,
-        window: None,
-    }
-}
-
-/// Fold backend figures into the probe rows. Bookable VRAM, never raw free
-/// VRAM, is what a fit decision on such a host must use.
-fn apply_hpc(gpus: &mut [Gpu], procs: &mut [Proc], hpc: &HpcData) {
-    for g in gpus.iter_mut() {
-        let Some(eff) = hpc.gpu(g.index) else {
-            continue;
-        };
-        let now = hpc.gpus.iter().find(|x| x.index == g.index);
-        g.capacity_mib = eff.capacity_gb * 1024;
-        g.bookable_mib = Some(eff.available_gb * 1024);
-        g.bookable_now_mib = now.map(|x| x.available_gb * 1024);
-        g.reserved_mib = eff.reserved_peak_gb * 1024;
-        g.reservation_required = eff.needs_reservation;
-        if eff.needs_reservation {
-            g.min_reserve_mib = hpc.rules.min_for(g.index) * 1024;
-            g.max_reserve_mib = hpc.rules.max_for(g.index) * 1024;
-        }
-    }
-
-    let by_pid: HashMap<i64, &HpcProcess> = hpc.processes.iter().map(|p| (p.pid, p)).collect();
-    for p in procs.iter_mut() {
-        let Some(hp) = by_pid.get(&p.pid) else {
-            continue;
-        };
-        if p.gpu < 0 {
-            p.gpu = hp.gpu;
-        }
-        if (p.user == "-" || p.user.is_empty()) && !hp.user.is_empty() {
-            p.user = hp.user.clone();
-        }
-        if (p.container_id == "-" || p.container_id.is_empty()) && !hp.container_id.is_empty() {
-            p.container_id = hp.container_id.clone();
-        }
-        if (p.container == "-" || p.container.is_empty()) && !hp.container.is_empty() {
-            p.container = hp.container.clone();
-        }
-    }
 }
 
 /// Run `ssh -O exit` for every host so no master outlives the UI.
@@ -876,7 +601,6 @@ pub fn close_masters(hosts: &[String], opts: &SshOpts) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{gpu_avail_mib, gpu_fits, Need};
 
     #[test]
     fn parses_records_and_strips_terminal_control_characters() {
@@ -909,71 +633,6 @@ mod tests {
         assert_eq!(o.procs[1].owner_label(), "user bob");
         assert!(!o.procs[0].cmd.contains('\x1b'));
         assert_eq!(o.fs[0].mount, "/work");
-    }
-
-    #[test]
-    fn reservation_backend_marks_bookable_memory_and_enriches_owners() {
-        let info = r#"{"user":"alice","reservation_required_gpus":[1],"no_reservation_needed_gpus":[0],"max_gpus_without_auth":2,"grace_period_minutes":15,"low_util_threshold_percent":50,"low_util_window_minutes":60,"min_reservation_memory":{"gpus":[1],"min_gb":40},"gpus":[{"index":0,"capacity_gb":80,"used_mem_mib":0,"free_mem_mib":81920,"reserved_peak_gb":0,"available_gb":80,"needs_reservation":false},{"index":1,"capacity_gb":80,"used_mem_mib":40960,"free_mem_mib":40960,"reserved_peak_gb":56,"available_gb":24,"needs_reservation":true}]}"#;
-        let avail = r#"{"start_time":"2026-01-01T10:00:00+08:00","end_time":"2026-01-01T14:00:00+08:00","gpus":[{"index":0,"capacity_gb":80,"reserved_peak_gb":0,"available_gb":80,"needs_reservation":false},{"index":1,"capacity_gb":80,"reserved_peak_gb":80,"available_gb":0,"needs_reservation":true}]}"#;
-        let status = r#"[{"index":0,"processes":[]},{"index":1,"processes":[{"pid":123,"name":"python","used_mem_mib":1024,"user":"alice","container_id":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","container_name":"train-a"},{"pid":124,"name":"serve","used_mem_mib":2048,"user":"bob","container_name":"host"}]}]"#;
-        let list = r#"[{"id":7,"user":"bob","gpu_id":1,"memory_gb":56,"start_time":"2026-01-01T00:00:00+08:00","end_time":"2026-01-02T00:00:00+08:00","created_at":"2025-12-31T20:00:00+08:00","reason":"training","state":"active"}]"#;
-        let text = format!(
-            "G\t0\tNVIDIA A100\t5\t0\t81920\t40\t100\n\
-             G\t1\tNVIDIA A100\t90\t40960\t81920\t60\t200\n\
-             U\t0\tGPU-aaa\nU\t1\tGPU-bbb\n\
-             P\t123\t-\t1024\tpython\tGPU-bbb\t-\n\
-             P\t124\tbob\t2048\tserve\tGPU-bbb\t-\n\
-             R\tinfo\t{info}\nR\tavail\t{avail}\nR\tstatus\t{status}\nR\tlist\t{list}\n"
-        );
-        let o = parse(&text);
-        let hpc = o.hpc.expect("reservation snapshot");
-        assert_eq!(hpc.user, "alice");
-        assert_eq!(hpc.rules.required, vec![1]);
-        assert_eq!(hpc.rules.min_for(1), 40);
-        assert_eq!(hpc.window_start, "2026-01-01T10:00:00+08:00");
-
-        let need = Need {
-            cards: 1,
-            free_mib: 24 * 1024,
-        };
-        // 24G is available now (info) but the window is fully reserved.
-        assert_eq!(o.gpus[1].bookable_now_mib, Some(24 * 1024));
-        assert_eq!(o.gpus[1].bookable_mib, Some(0));
-        assert_eq!(o.gpus[1].reserved_mib, 80 * 1024);
-        assert_eq!(o.gpus[1].capacity_mib, 80 * 1024);
-        assert!(o.gpus[1].reservation_required);
-        assert_eq!(o.gpus[1].min_reserve_mib, 40 * 1024);
-        assert!(
-            gpu_fits(&o.gpus[1], &need, None).is_none(),
-            "window is full"
-        );
-        // A card without backend data still falls back to hardware free VRAM.
-        assert_eq!(gpu_avail_mib(&o.gpus[1]), Some(0));
-
-        let p = o.procs.iter().find(|p| p.pid == 123).expect("proc 123");
-        assert_eq!(p.user, "alice", "owner comes from hpc status");
-        assert_eq!(p.container, "train-a");
-        assert_eq!(hpc.bookings.len(), 1);
-        assert_eq!(hpc.processes.len(), 2);
-        assert!(hpc.processes.iter().any(|p| p.container == "train-a"));
-        assert_eq!(hpc.windows.len(), 1);
-        assert_eq!(hpc.windows[0].gpus[1].available_gb, 0);
-    }
-
-    #[test]
-    fn parses_every_avail_record_as_a_window() {
-        let info = r#"{"user":"alice","reservation_required_gpus":[1],"gpus":[]}"#;
-        let a1 = r#"{"start_time":"2026-01-01T10:00:00+08:00","end_time":"2026-01-01T14:00:00+08:00","gpus":[{"index":1,"capacity_gb":80,"available_gb":0,"needs_reservation":true}]}"#;
-        let a2 = r#"{"start_time":"2026-01-01T12:00:00+08:00","end_time":"2026-01-01T16:00:00+08:00","gpus":[{"index":1,"capacity_gb":80,"available_gb":40,"needs_reservation":true}]}"#;
-        let text = format!("R\tinfo\t{info}\nR\tavail\t{a1}\nR\tavail\t{a2}\n");
-        let hpc = parse(&text).hpc.expect("reservation snapshot");
-        assert_eq!(hpc.windows.len(), 2);
-        assert_eq!(hpc.windows[0].gpus[0].available_gb, 0);
-        assert_eq!(hpc.windows[1].gpus[0].available_gb, 40);
-        // The single-window views mirror the first queried window.
-        assert_eq!(hpc.window_start, "2026-01-01T10:00:00+08:00");
-        assert_eq!(hpc.window_gpus.len(), 1);
-        assert_eq!(hpc.window_gpus[0].available_gb, 0);
     }
 
     #[test]
@@ -1015,9 +674,6 @@ mod tests {
             gpu: true,
             procs: false,
             mem: false,
-            reservations: Vec::new(),
-            hpc_windows: Vec::new(),
-            hpc_extra: true,
         };
         let one_shot = opts(None).args().join(" ");
         assert!(one_shot.contains("BatchMode=yes"));

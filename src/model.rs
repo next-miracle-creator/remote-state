@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::time::Instant;
 
+use crate::agent::AgentState;
 use crate::local::HostLayout;
+use crate::magpie::MagpieState;
+use crate::proxy::ProxyState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -13,12 +16,10 @@ pub enum View {
     /// Cross-host ranking of individual cards by free VRAM. This is the
     /// "where can I start a job right now?" view, not a host overview.
     Free,
-    /// Detailed analysis for hosts with a reservation backend: rules, exact
-    /// bookable capacity per window, current bookings, and copy-ready commands.
-    Reserve,
-    /// Scan several future reservation windows and report the earliest one
-    /// that can take the requested job.
-    When,
+    /// Local reverse-SSH proxy services and end-to-end proxy reachability.
+    Net,
+    /// Magpie and coding-agent status on each host, with per-host Apply.
+    Agent,
 }
 
 impl View {
@@ -28,8 +29,8 @@ impl View {
             "gpu" => Some(View::Gpu),
             "data" => Some(View::Data),
             "free" | "avail" | "available" => Some(View::Free),
-            "reserve" | "reservation" | "book" => Some(View::Reserve),
-            "when" | "plan" | "next" => Some(View::When),
+            "net" | "network" | "proxy" => Some(View::Net),
+            "agent" | "agents" => Some(View::Agent),
             _ => None,
         }
     }
@@ -77,18 +78,6 @@ pub struct Gpu {
     pub temp: i64,
     pub power: f64, // W
     pub shared: bool,
-    /// Bookable VRAM from a reservation backend. `None` means no backend or
-    /// no data for this card; `Some` is what `--need`/`--total` must use.
-    pub bookable_mib: Option<i64>,
-    /// Bookable capacity over the whole future horizon, before a window query.
-    pub bookable_now_mib: Option<i64>,
-    /// Already-reserved peak, from the same source as `bookable_mib`.
-    pub reserved_mib: i64,
-    pub capacity_mib: i64,
-    pub reservation_required: bool,
-    /// Minimum and maximum reservation size for this card (0 = no rule).
-    pub min_reserve_mib: i64,
-    pub max_reserve_mib: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -138,182 +127,6 @@ impl Proc {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct HpcGpu {
-    pub index: i64,
-    pub capacity_gb: i64,
-    pub available_gb: i64,
-    pub reserved_peak_gb: i64,
-    pub needs_reservation: bool,
-    pub used_mem_mib: i64,
-    pub free_mem_mib: i64,
-}
-
-/// Availability for one queried future window, as returned by `hpc avail`.
-#[derive(Clone, Debug, Default)]
-pub struct HpcWindow {
-    pub start: String,
-    pub end: String,
-    pub gpus: Vec<HpcGpu>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HpcRules {
-    pub required: Vec<i64>,
-    pub no_reservation: Vec<i64>,
-    pub max_gpus_without_auth: i64,
-    pub grace_minutes: i64,
-    pub low_util_pct: i64,
-    pub low_util_window_min: i64,
-    /// `(card indexes, GiB)` rules, kept as ranges because the daemon groups
-    /// cards instead of repeating one entry per GPU.
-    pub min_mem: Vec<(Vec<i64>, i64)>,
-    pub max_mem: Vec<(Vec<i64>, i64)>,
-}
-
-impl HpcRules {
-    fn rule_for(rules: &[(Vec<i64>, i64)], gpu: i64) -> i64 {
-        rules
-            .iter()
-            .find(|(cards, _)| cards.contains(&gpu))
-            .map(|(_, gb)| *gb)
-            .unwrap_or(0)
-    }
-
-    pub fn min_for(&self, gpu: i64) -> i64 {
-        Self::rule_for(&self.min_mem, gpu)
-    }
-
-    pub fn max_for(&self, gpu: i64) -> i64 {
-        Self::rule_for(&self.max_mem, gpu)
-    }
-
-    /// `1-7, 9` for compact display.
-    pub fn required_label(&self) -> String {
-        ranges_label(&self.required)
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HpcReservation {
-    pub id: i64,
-    pub gpu: i64,
-    pub memory_gb: i64,
-    pub start: String,
-    pub end: String,
-    pub reason: String,
-    pub state: String,
-    pub user: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HpcProcess {
-    pub pid: i64,
-    pub gpu: i64,
-    pub name: String,
-    pub user: String,
-    pub container: String,
-    pub container_id: String,
-    pub mem_mib: i64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HpcData {
-    pub user: String,
-    pub rules: HpcRules,
-    pub gpus: Vec<HpcGpu>,
-    pub window: Option<String>,
-    pub window_start: String,
-    pub window_end: String,
-    pub window_gpus: Vec<HpcGpu>,
-    /// Every window the probe asked about, in query order. The first entry is
-    /// also mirrored into `window_*` for the single-window views.
-    pub windows: Vec<HpcWindow>,
-    pub bookings: Vec<HpcReservation>,
-    pub processes: Vec<HpcProcess>,
-}
-
-impl HpcData {
-    /// The availability the fit logic should use: the requested future window
-    /// when one was queried, otherwise the conservative whole-horizon figure.
-    pub fn effective_gpus(&self) -> &[HpcGpu] {
-        if self.window_gpus.is_empty() {
-            &self.gpus
-        } else {
-            &self.window_gpus
-        }
-    }
-
-    pub fn gpu(&self, index: i64) -> Option<&HpcGpu> {
-        self.effective_gpus().iter().find(|g| g.index == index)
-    }
-
-    pub fn mine(&self) -> impl Iterator<Item = &HpcReservation> {
-        self.bookings.iter().filter(|r| r.user == self.user)
-    }
-
-    pub fn active_bookings(&self) -> impl Iterator<Item = &HpcReservation> {
-        self.bookings
-            .iter()
-            .filter(|r| r.state == "active" || r.state == "upcoming")
-    }
-
-    pub fn window_label(&self) -> Option<String> {
-        self.window.as_ref().map(|w| {
-            if self.window_start.is_empty() || self.window_end.is_empty() {
-                w.clone()
-            } else {
-                format!(
-                    "{w} · {}→{}",
-                    short_dt(&self.window_start),
-                    short_dt(&self.window_end)
-                )
-            }
-        })
-    }
-}
-
-pub fn ranges_label(values: &[i64]) -> String {
-    if values.is_empty() {
-        return "-".into();
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = sorted[0];
-    let mut prev = sorted[0];
-    for &v in &sorted[1..] {
-        if v == prev + 1 {
-            prev = v;
-            continue;
-        }
-        parts.push(if start == prev {
-            start.to_string()
-        } else {
-            format!("{start}-{prev}")
-        });
-        start = v;
-        prev = v;
-    }
-    parts.push(if start == prev {
-        start.to_string()
-    } else {
-        format!("{start}-{prev}")
-    });
-    parts.join(",")
-}
-
-/// `2026-12-13T21:30:00+08:00` -> `12-13 21:30`. Unknown shapes pass through.
-pub fn short_dt(s: &str) -> String {
-    if let Some(t) = s.find('T') {
-        if t >= 5 && s.len() >= t + 6 {
-            return format!("{} {}", &s[5..t], &s[t + 1..t + 6]);
-        }
-    }
-    s.to_string()
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct Fs {
     pub mount: String,
     pub fstype: String,
@@ -345,9 +158,12 @@ pub struct Host {
     pub probe_ms: u64,
     /// Optional local labels for the paths that matter on this host.
     pub layout: Option<HostLayout>,
-    /// Reservation-backend snapshot, only when the host has a configured
-    /// backend and it answered.
-    pub hpc: Option<HpcData>,
+    /// Local reverse-proxy service and its last read-only reachability check.
+    pub proxy: Option<ProxyState>,
+    /// Local Magpie tunnel service and its last read-only reachability check.
+    pub magpie: Option<MagpieState>,
+    /// Magpie/agent workspace state for the `agent` view (probed on demand).
+    pub agent: Option<AgentState>,
 }
 
 impl Host {
@@ -364,7 +180,9 @@ impl Host {
             sampled_at: None,
             probe_ms: 0,
             layout: None,
-            hpc: None,
+            proxy: None,
+            magpie: None,
+            agent: None,
         }
     }
 
@@ -380,7 +198,6 @@ impl Host {
         self.info = None;
         self.gpus.clear();
         self.procs.clear();
-        self.hpc = None;
         self.sampled_at = None;
     }
 
@@ -652,19 +469,9 @@ pub fn gpu_free_mib(g: &Gpu) -> Option<i64> {
     }
 }
 
-/// VRAM this card can actually hand to a new job. A reservation backend's
-/// bookable figure wins because hardware-free memory can already be spoken for
-/// by an approved reservation; without backend data it falls back to free VRAM.
+/// VRAM this card can hand to a new job right now.
 pub fn gpu_avail_mib(g: &Gpu) -> Option<i64> {
-    match (g.bookable_mib, gpu_free_mib(g)) {
-        // Bookable capacity is a reservation limit, not a promise that the
-        // memory is physically empty: a no-reservation card can report 80G
-        // bookable while 40G is in use. Physically free VRAM is the harder
-        // constraint, so take the smaller of the two.
-        (Some(b), Some(free)) => Some(b.max(0).min(free)),
-        (Some(b), None) => Some(b.max(0)),
-        (None, free) => free,
-    }
+    gpu_free_mib(g)
 }
 
 /// A job requirement. `cards == 1` means one card with at least `free_mib`
@@ -708,16 +515,6 @@ pub fn gpu_fits(g: &Gpu, need: &Need, max_util: Option<i64>) -> Option<i64> {
     let free = gpu_avail_mib(g)?;
     if free < need.free_mib {
         return None;
-    }
-    // A card that requires a reservation can also refuse sizes outside its
-    // allowed range. Cards usable without one are not constrained this way.
-    if g.reservation_required {
-        if g.min_reserve_mib > 0 && need.free_mib < g.min_reserve_mib {
-            return None;
-        }
-        if g.max_reserve_mib > 0 && need.free_mib > g.max_reserve_mib {
-            return None;
-        }
     }
     if let Some(mu) = max_util {
         if g.util < 0 || g.util > mu {
@@ -1093,15 +890,15 @@ mod tests {
         let got = order_hosts(
             vec![
                 "6099".into(),
-                "orb".into(),
+                "alpha".into(),
                 "9998".into(),
                 "9910".into(),
                 "6098".into(),
-                "AGXorin".into(),
+                "beta".into(),
             ],
             &["6098".into()],
         );
-        assert_eq!(got, vec!["6098", "9910", "9998", "6099", "AGXorin", "orb"]);
+        assert_eq!(got, vec!["6098", "9910", "9998", "6099", "alpha", "beta"]);
 
         // Without pins the numeric rule is the only ordering input.
         let got = order_hosts(vec!["6099".into(), "9998".into()], &[]);
@@ -1141,6 +938,11 @@ mod tests {
         assert_eq!(View::parse("free"), Some(View::Free));
         assert_eq!(View::parse("avail"), Some(View::Free));
         assert_eq!(View::parse("available"), Some(View::Free));
+        assert_eq!(View::parse("net"), Some(View::Net));
+        assert_eq!(View::parse("network"), Some(View::Net));
+        assert_eq!(View::parse("proxy"), Some(View::Net));
+        assert_eq!(View::parse("agent"), Some(View::Agent));
+        assert_eq!(View::parse("agents"), Some(View::Agent));
     }
 
     #[test]
@@ -1203,85 +1005,6 @@ mod tests {
         let groups = fit_groups(&host, &four, Some(10), true);
         assert_eq!(groups[0].model, "A800 80G");
         assert!(groups.iter().all(|g| g.model != "A100 80G"));
-    }
-
-    #[test]
-    fn bookable_memory_and_reservation_rules_drive_fit() {
-        let mut g = Gpu {
-            index: 1,
-            name: "NVIDIA A100-SXM4-80GB".into(),
-            util: 0,
-            mem_used: 0,
-            mem_total: 81920,
-            bookable_mib: Some(24 * 1024),
-            bookable_now_mib: Some(24 * 1024),
-            capacity_mib: 80 * 1024,
-            reservation_required: true,
-            min_reserve_mib: 40 * 1024,
-            ..Default::default()
-        };
-        assert_eq!(gpu_avail_mib(&g), Some(24 * 1024));
-
-        // The card looks empty but only 24G is bookable, and its floor is 40G:
-        // a 24G request is refused even though hardware free VRAM is 80G.
-        let small = Need {
-            cards: 1,
-            free_mib: 24 * 1024,
-        };
-        assert!(gpu_fits(&g, &small, None).is_none());
-        let floor = Need {
-            cards: 1,
-            free_mib: 40 * 1024,
-        };
-        assert!(gpu_fits(&g, &floor, None).is_none(), "40G > 24G bookable");
-
-        // With enough bookable memory the same request fits.
-        g.bookable_mib = Some(48 * 1024);
-        assert_eq!(gpu_fits(&g, &floor, None), Some(48 * 1024));
-
-        // A host's pool is the sum of bookable memory, not hardware free VRAM.
-        let mut h = Host::new("h".into());
-        h.gpus = vec![
-            Gpu {
-                index: 0,
-                mem_total: 81920,
-                bookable_mib: Some(0),
-                ..Default::default()
-            },
-            Gpu {
-                index: 1,
-                mem_total: 81920,
-                bookable_mib: Some(40 * 1024),
-                ..Default::default()
-            },
-        ];
-        let plan = total_plan(&h, 80 * 1024, None);
-        assert_eq!(plan.available, 40 * 1024);
-        assert_eq!(plan.parts, vec![(1, 40 * 1024)]);
-    }
-
-    #[test]
-    fn bookable_capacity_is_capped_by_physically_free_memory() {
-        // A no-reservation card can report its whole capacity as bookable even
-        // while another process holds half of it.
-        let g = Gpu {
-            index: 0,
-            name: "NVIDIA A100-SXM4-80GB".into(),
-            util: 0,
-            mem_used: 40 * 1024,
-            mem_total: 80 * 1024,
-            bookable_mib: Some(80 * 1024),
-            capacity_mib: 80 * 1024,
-            ..Default::default()
-        };
-        assert_eq!(gpu_free_mib(&g), Some(40 * 1024));
-        assert_eq!(gpu_avail_mib(&g), Some(40 * 1024));
-
-        let need = Need {
-            cards: 1,
-            free_mib: 60 * 1024,
-        };
-        assert!(gpu_fits(&g, &need, None).is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::hosts::home_dir;
 use crate::local::LocalConfig;
+use crate::magpie::LocalGateways;
 use crate::model::{Need, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,21 +65,11 @@ pub struct Config {
     pub config_file: PathBuf,
     /// Parsed contents of `config_file`.
     pub local: LocalConfig,
+    /// Last local gateway check (runtime state, not read from the config file).
+    pub net_gateways: LocalGateways,
     pub hosts: Vec<String>,
     pub explicit_hosts: bool,
-    /// `when` view: first window offset from now, in minutes.
-    pub when_from_min: u64,
-    /// `when` view: spacing between window starts, in minutes.
-    pub when_step_min: u64,
-    /// `when` view: requested reservation length, in minutes.
-    pub when_duration_min: u64,
-    /// `when` view: how far ahead to scan, in minutes.
-    pub when_horizon_min: u64,
 }
-
-/// Upper bound on `hpc avail` calls in one plan. Each is a daemon query; a
-/// large horizon with a tiny step must not turn into hundreds of them.
-pub const MAX_WHEN_WINDOWS: usize = 48;
 
 impl Default for Config {
     fn default() -> Self {
@@ -116,56 +107,24 @@ impl Default for Config {
             roles_file: home_dir().join(".config/remote-state/roles"),
             config_file: home_dir().join(".config/remote-state/config"),
             local: LocalConfig::default(),
+            net_gateways: LocalGateways::default(),
             hosts: Vec::new(),
             explicit_hosts: false,
-            when_from_min: 30,
-            when_step_min: 120,
-            when_duration_min: 240,
-            when_horizon_min: 24 * 60,
         }
     }
 }
 
 impl Config {
-    /// `+start/duration` windows for the planning probe, in chronological
-    /// order. The count is capped so one plan stays a handful of daemon calls.
-    pub fn when_windows(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let step = self.when_step_min.max(1);
-        let mut start = self.when_from_min;
-        while start < self.when_horizon_min && out.len() < MAX_WHEN_WINDOWS {
-            out.push(format!(
-                "{}/{}",
-                fmt_rel(start),
-                fmt_duration(self.when_duration_min)
-            ));
-            start = start.saturating_add(step);
+    /// Base per-host probe cadence for the active view. GPU-bearing views keep
+    /// the interactive `interval`; the disk-only `data` view refreshes at
+    /// `disk_interval` because filesystem usage changes slowly and probing
+    /// faster would only reconnect for a host header with no new disk data.
+    pub fn probe_interval_secs(&self) -> u64 {
+        let base = self.interval.max(1);
+        match self.view {
+            View::Data => base.max(self.disk_interval.max(1)),
+            _ => base,
         }
-        if out.is_empty() {
-            out.push(format!(
-                "{}/{}",
-                fmt_rel(self.when_from_min),
-                fmt_duration(self.when_duration_min)
-            ));
-        }
-        out
-    }
-}
-
-/// `30` -> `+30m`, `150` -> `+2h30m`, `240` -> `+4h`.
-pub fn fmt_rel(minutes: u64) -> String {
-    format!("+{}", fmt_duration(minutes))
-}
-
-/// `30` -> `30m`, `150` -> `2h30m`, `240` -> `4h`, `1440` -> `24h`.
-pub fn fmt_duration(minutes: u64) -> String {
-    let m = minutes.max(1);
-    let h = m / 60;
-    let rest = m % 60;
-    match (h, rest) {
-        (0, m) => format!("{m}m"),
-        (h, 0) => format!("{h}h"),
-        (h, m) => format!("{h}h{m}m"),
     }
 }
 
@@ -197,12 +156,12 @@ impl Config {
                 cfg.view = View::Free;
                 view_explicit = true;
             }
-            "reserve-state" => {
-                cfg.view = View::Reserve;
+            "net-state" => {
+                cfg.view = View::Net;
                 view_explicit = true;
             }
-            "when-state" => {
-                cfg.view = View::When;
+            "agent-state" => {
+                cfg.view = View::Agent;
                 view_explicit = true;
             }
             _ => {}
@@ -326,14 +285,6 @@ impl Config {
                         cfg.total_mib = parse_size_mib(v, "--total")?;
                     } else if let Some(v) = arg.strip_prefix("--max-util=") {
                         cfg.max_util = Some(parse_util(v, "--max-util")?);
-                    } else if let Some(v) = arg.strip_prefix("--from=") {
-                        cfg.when_from_min = parse_relative_min(v, "--from")?;
-                    } else if let Some(v) = arg.strip_prefix("--step=") {
-                        cfg.when_step_min = parse_minutes(v, "--step")?;
-                    } else if let Some(v) = arg.strip_prefix("--duration=") {
-                        cfg.when_duration_min = parse_minutes(v, "--duration")?;
-                    } else if let Some(v) = arg.strip_prefix("--horizon=") {
-                        cfg.when_horizon_min = parse_minutes(v, "--horizon")?;
                     } else if arg.starts_with('-') && arg != "-" {
                         return Err(format!("unknown option: {arg} (try --help)"));
                     } else if let Some(v) = View::parse(arg) {
@@ -455,50 +406,6 @@ fn parse_util(v: &str, what: &str) -> Result<i64, String> {
     Ok(n)
 }
 
-/// Parse a duration such as `30m`, `4h`, `90m`, `1h30m` or `2d` into minutes.
-/// A bare number is rejected so `--step=4` cannot silently mean 4 minutes.
-fn parse_minutes(v: &str, what: &str) -> Result<u64, String> {
-    let s = v.trim();
-    if s.is_empty() {
-        return Err(format!("{what} needs a duration such as 4h or 30m"));
-    }
-    let mut total: u64 = 0;
-    let mut digits = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-            continue;
-        }
-        let n: u64 = digits
-            .parse()
-            .map_err(|_| format!("{what}: bad duration {v:?} (try 4h or 30m)"))?;
-        digits.clear();
-        let mult = match ch {
-            'm' | 'M' => 1,
-            'h' | 'H' => 60,
-            'd' | 'D' => 24 * 60,
-            _ => return Err(format!("{what}: unknown unit {ch:?} in {v:?}")),
-        };
-        total = total.saturating_add(n.saturating_mul(mult));
-    }
-    if !digits.is_empty() {
-        return Err(format!("{what}: missing unit in {v:?} (try 4h)"));
-    }
-    if total == 0 {
-        return Err(format!("{what}: duration must be greater than zero"));
-    }
-    Ok(total)
-}
-
-/// `+30m`, `+1h`, `+2h30m` -> minutes from now.
-fn parse_relative_min(v: &str, what: &str) -> Result<u64, String> {
-    let body = v
-        .trim()
-        .strip_prefix('+')
-        .ok_or_else(|| format!("{what}: needs a relative offset such as +30m or +1h"))?;
-    parse_minutes(body, what)
-}
-
 /// Parse a VRAM size into MiB. `40G`, `40GB`, `512M`, `1.5T` and bare numbers
 /// (MiB) are accepted. This is deliberately local and dependency-free.
 fn parse_size_mib(v: &str, what: &str) -> Result<i64, String> {
@@ -551,24 +458,24 @@ Views:
   gpu        every GPU card: utilization / VRAM / temperature / power
   data       per-filesystem rows with role, sorted by usage
   free       every card across hosts, idle first then free VRAM (alias: avail)
-  reserve    reservation backend: rules, bookable vs reserved VRAM, bookings,
-             live owners and copy-ready commands for a configured window
-  when       scan several future reservation windows and show the earliest
-             one that can take the job (aliases: plan, next)
+  net        local reverse-SSH proxy services and end-to-end proxy reachability
+             (aliases: network, proxy; binary: net-state)
+  agent      Magpie and coding-agent status per host, with a per-host workspace
+             for Apply, model wiring, gateway keys, Magpie update/TUI
+             (aliases: agents; binary: agent-state)
 
 Every GPU card gets its own row with two horizontal bars. On a wide terminal a
-per-host header names the columns (GPU MODEL FREE [BOOK] UTIL VRAM TEMP PWR) and
+per-host header names the columns (GPU MODEL FREE UTIL VRAM TEMP PWR) and
 the rows line up under it; narrow terminals use inline labels. Capacity comes
-before activity: FREE (or BOOK when it is the true usable figure) is bold, while
+before activity: FREE is bold, while
 bars, temperature and power are context.
   util   percent of time the GPU was busy
   vram   fraction of card memory in use
 Both have green/yellow/red thresholds, empty cells are dim, and numeric columns
 are right-aligned. The footer legend spells the colour ranges out. In the free
 ranking a card with <=10% VRAM left is labelled `full`, not `idle`. The `FREE`
-figure is what a new job can use; on a reservation backend the `BOOK` column
-shows the smaller usable bookable figure when it differs. The host line leads
-with max free and usable-idle cards, then hostname/load as dim context.
+figure is what a new job can use. The host line leads with max free and
+usable-idle cards, then hostname/load as dim context.
 
 Card order is by model name by default; press `s` in watch mode to put the
 card with the most free VRAM first (least occupied first). One-shot mode
@@ -588,12 +495,18 @@ Watch keys:
   ] / [     change the per-host total need by 20G (default: off)
   s         toggle card order (not in the free view)
   r         probe every host now
+In all and gpu, ↑/↓ (j/k) select a host and Enter opens its host workspace
+(overview, gpu, data, net, agent); in the agent view ↑/↓ select a host and
+Enter opens the same workspace, with a and n jumping to its agent and net
+sections. Esc returns to the host list.
 A card row gets a ▸ marker and a quiet background fill after 3 consecutive
 samples in which that card's free VRAM is at or above the current need. The
 fill is derived from the terminal's own foreground/background (a luminance
 step, not a status hue); if the terminal cannot report its colours, the row is
 underlined instead. If the card dips, goes offline, or you change the need, the
-streak starts over.
+streak starts over. The footer hint/legend band carries a quieter step of the
+same palette (a 1.16:1 background shift) so it stays distinct from host
+content; when the palette query fails it keeps the plain terminal background.
 
 Refresh cadence: each host runs on its own schedule, so a slow host never
 delays the others. While you are interacting it probes every --watch=SEC
@@ -645,29 +558,90 @@ Local display preferences live in
 one directive per line:
   pin gpu-a gpu-b
   layout gpu-a A100 projects=/work datasets=/datasets
-  reservation gpu-a hpc window=+1h/4h
+  proxy label com.example.remote_proxy
+  proxy upstream 127.0.0.1:7897
+  proxy port-base 27890
+  proxy remote-env .config/proxy.env
+  magpie label com.example.remote_magpie
+  magpie upstream 127.0.0.1:3425
+  magpie remote-port 34250
+  magpie port gpu-a 34251
 `pin` supplies the default order when --pin/REMOTE_STATE_PIN is absent.
 `layout` labels paths on that host; the all view shows each path's free space
-and the data view lists the labels. `reservation` opts that host into read-only
-`hpc info/status/list [avail]` queries; the optional relative window narrows
-availability to a future slot. Unknown directives are ignored, and the file
-never adds hosts to the ssh_config list.
+and the data view lists the labels. `proxy` configures the local LaunchAgent Label
+prefix (<label>.<alias>), the Mac upstream endpoint, the port base for new
+tunnel assignments, and the remote proxy env path (relative to the remote
+home). `magpie` configures the local Magpie tunnel LaunchAgent label prefix
+(<label>.<alias>), the Mac Magpie endpoint checked via /api/hello, the remote
+loopback port for new tunnels (default 34250), and per-host `magpie port
+<alias> <port>` overrides. Defaults are generic (local.remote-state.magpie,
+127.0.0.1:3425, 34250). Unknown directives are ignored, and the file never
+adds hosts to the ssh_config list.
 
-On a host with a reservation backend, free VRAM is not bookable VRAM: a nearly
-empty card can have 0G available because another user already holds it. The
-fit ranking, --need, --total and --check use bookable memory there. `reserve`
-prints the rules, per-card bookable/reserved figures, current bookings, the
-largest live owner and a copy-ready `hpc reserve` line. remote-state only ever
-runs the read-only query commands; it never books, cancels or writes remotely.
+`net` shows two independent channels per host, proxy and magpie, as two cards
+under one host heading (proxy then magpie; the host name is not repeated and
+the bold channel names and status glyphs lead each card). A local gateway check runs once per baseline: proxy
+upstream TCP reachability and Magpie /api/hello identity plus version. The
+proxy row shows local LaunchAgent service, tunnel forward, remote proxy env,
+listening address, end-to-end HTTPS check through the declared proxy (204 from
+a generate_204 endpoint), check time, and warnings/SSH notes (missing env,
+port mismatch, exposed listener, unexpected upstream/plist issue; stopped
+services also show the last meaningful LaunchAgent stderr line when
+available). An exposed listener warning still means proxy_on works; it says
+the remote port is open to the remote network (for example sshd GatewayPorts
+yes). The primary proxy answer is whether proxy_on works: if the remote env
+and loopback check pass, the host is ok even when the local LaunchAgent is
+stopped or crash-looping and an older tunnel still serves the port. Only when
+that path fails does service state classify the cause: running but failed/warn,
+stopped (no working tunnel), or none (no plist).
 
-`when` answers \"when can I start?\" without editing the configured window: it
-generates windows from --from/--step/--duration/--horizon (48 at most), asks the
-backend about all of them in one SSH session, and reports the earliest window
-whose legally bookable VRAM covers --need/--total. Every window is also listed
-with its bookable pool and blocking reason (below the reservation floor, size
-outside min/max, or simply full). A booking command for the earliest fit is
-printed, never run. `when` is always one-shot (watch refresh is disabled) so it
-does not repeatedly query dozens of windows.
+The magpie row shows local LaunchAgent service, tunnel forward, remote Magpie
+readiness (installed/running/version and whether the remote `mac` provider
+points at the tunnel), listening address, end-to-end GET /api/hello check
+(200 with magpie identity), check time, and warnings (remote Magpie missing or
+not running, provider missing/mismatch, exposed listener, tunnel port/upstream
+mismatch). Magpie ok means the tunnel is reachable, remote Magpie is running,
+and the provider points at the tunnel when detectable; an unknown provider does
+not hard-fail. Reachable but remote not ready (or any warning) is warn; a
+failed tunnel is fail. One combined read-only SSH probe per host covers both
+channels when either service is installed; probes use --noproxy '*' and never
+inherit ambient proxy settings. The title counts proxy and magpie separately.
+Detailed statuses are green ✓ usable, red ✗ failed, yellow ! warning, dim ?
+unchecked, off stopped, dim – no service. The all (and gpu) host
+heading carries compact badges `· proxy <glyph> · magpie <glyph>`: ✓ usable,
+! warning/partial (for example an exposed listener, or a Magpie tunnel that
+works while remote Magpie is not ready), ✗ failed, … checking, – no usable
+service. State is read once when the tool starts and again only on `r`
+(reread local LaunchAgents and recheck installed services, including stopped
+ones); there is no periodic local or network polling. The probe itself is
+read-only.
+
+In the interactive net view, select a (host, channel) row with ↑/↓ (or j/k),
+then press i or Enter to install/repair, s to stop, or u to uninstall; keys
+act only on the selected channel, and the confirmation names the channel.
+Proxy actions install/repair proxy_on (per-host ~/.local/bin/ssh-<alias>
+wrapper, local plist, managed remote proxy env/helper blocks); stop keeps plist
+and remote config; uninstall removes the local plist plus managed remote
+block/helpers. When already usable, proxy install/repair just verifies and
+changes nothing (a running direct-ssh LaunchAgent is upgraded to the wrapper);
+repair reuses a valid existing port when free or assigns a fresh one instead
+of killing remote sessions. Magpie actions are local-only and never touch the
+proxy channel or remote Magpie/provider/files: install/repair writes
+~/.local/bin/ssh-magpie-<alias> and <magpie label>.<alias> forwarding the
+configured remote port to the local Magpie upstream (logs under
+~/.local/state/remote-state/logs: proxy-<label>.{{out,err}}.log / magpie-<alias>.{{out,err}}.log,
+in a private 0700 directory with 0600 files); an already working tunnel (including
+an existing direct-ssh plist) is verified without rewrite/restart, while a
+running direct-ssh wrapper is upgraded. The port is fixed policy: it is never
+changed silently; a preflight remote listener check fails with instructions to
+stop the holder or set `magpie port <alias> <port>` and update the remote
+provider manually. If the tunnel works but remote Magpie is not ready, install
+returns a warning. Magpie stop disables and boots out the local LaunchAgent
+keeping plist and wrapper; uninstall also removes the plist and managed
+wrapper. After any action the tool rereads local state and runs the real
+end-to-end check; a global busy lock and per-channel stale-result protection
+apply until it finishes. Stop/uninstall are unavailable in one-shot/--json
+output. See the README for the exact files and launchctl commands managed.
 
 Filtering is a case-insensitive substring match over the alias, the remote
 hostname, every GPU model and every mounted path. Mount matching applies in
@@ -681,7 +655,96 @@ can be met and 1 when it cannot. It needs --need, --total or --min-free. Other
 runtime errors exit 2.
 
 The binary name selects the view too: gpu-state = gpu, data-state = data,
-free-state = free, reserve-state = reserve, when-state = when.
+free-state = free, net-state = net, agent-state = agent.
+
+`agent` shows one heading per host and three read-only facts lines: Magpie
+(installed/version, running role, daemon unit and linger), the link (tunnel
+port, remote provider `mac` root/key/model count) and agents (the four core
+harnesses Claude Code, Pi, Codex and `agy`, plus any extra detected `magpie ls`
+harnesses such as OpenCode; detected state and current model). Detection is
+not connection: unchanged routes stay native, and nothing is wired by default.
+Missing/mismatched
+providers, empty model lists, stopped daemons and `linger off` are shown once
+inline as facts; an extra warning line is appended only for state not visible
+there, currently daemon proxy-env drift. The probe is read-only and runs once
+at startup, again on `r` and after an operation; there is no periodic polling.
+
+In every host-list view (all, gpu and agent) select a host with ↑/↓ (j/k) and
+press Enter to open its host workspace, the collection of that host's detailed
+panels. It starts on `overview`; in the agent board `a` opens the same
+workspace on its `agent` section and `n` opens it directly on `net`. The
+workspace has five sections: `overview`, `gpu`, `data`, `net` and `agent`.
+Tab/←/→ cycle sections, 1-5 jump directly, Esc returns to the host list, and
+r refreshes. Opening a workspace runs a full on-demand resource probe for that
+host only and ignores partial collector results for it while open (the agent
+board does not continuously poll GPU/disk state); outside the agent board the
+workspace also fetches agent facts on demand on overview/agent, so every tab
+works everywhere. Overview collects system, GPU, storage, net and agent
+summaries, and on it g/d/n/a jump to the matching section. The
+gpu section shows cards and top processes (s sort, +/- need, [ ] total); data
+shows mounts and layout labels. The agent section lists the four core harnesses and any
+extra `magpie ls` rows with transient checkboxes that start unchecked, the
+detected state, the current model (read-only) and the model Apply would wire
+if checked. Unchecked rows keep their current native or Magpie route; Magpie
+does not connect every detected harness by default. Keys: Space toggles a
+checkbox, m chooses a `mac/...`
+model (default is the first `mac/auto/...`, else the first `mac/...` model),
+a runs Apply, k opens the gateway-key menu, p opens the harness proxy panel
+(Codex, agy, Claude Code), t opens `magpie tui` over SSH, u runs `magpie
+update`, ↑/↓ selects an agent row. The harness proxy panel probes read-only on
+open, defaults to Codex/agy, shows configured rows green, uses Space to set or
+update and x to remove managed entries, and confirms before writing; it is
+independent of Magpie wiring and does not require a tunnel health check. The
+net section shows that
+host's proxy and magpie channel cards and accepts the usual i/Enter, s and u
+channel actions.
+
+Apply is idempotent and only touches what is checked or inconsistent: it
+ensures the Magpie tunnel through the existing net planner when needed,
+installs the terminal Magpie build when missing, refreshes the user daemon
+with a deliberately built environment (PATH includes ~/.local/bin and the
+binary directory; proxy variables match the current remote proxy route or are
+absent when direct), adds/updates remote provider `mac` to
+http://127.0.0.1:<tunnel port>, refreshes its models, then installs and wires
+only the checked agents. When a checked codex/claude agent is not installed
+yet, Apply's confirmation also offers (p toggle, default on) to configure its
+harness proxy after install using the configured remote port (no tunnel health
+check). Unchecked agents are left untouched. `agy`
+has no automated installer in Magpie and is reported as manual-only. If any
+Apply/update step fails, its report shows the error, a note that completed
+steps are not rolled back, and a secret-free manual continuation guide (`$KEY`
+stands for a gateway secret passed on stdin); Ctrl-C in the report leaves the
+TUI so the user can finish manually. Ctrl-C during Apply stops the local SSH
+client and skips later scripts; a remote step already running may still finish
+and partial changes remain. Installs never use sudo and download over HTTPS
+only (curl --proto '=https' --tlsv1.2, private 0600 temp file); vendor
+installer scripts (Magpie, Claude Code, Codex) are executed as published and
+are not reviewed or pinned by remote-state. Pi uses bun, classic yarn (v1),
+pnpm, then npm, and stops with an error when the npm global prefix is not
+writable.
+
+Gateway keys are created on this Mac with `magpie gateway-key add <name>` (the
+secret is printed once), removed after confirmation with `magpie gateway-key
+remove <id>` (local only; d/Delete on an existing key), or chosen from the
+local `gateway-key list`; Magpie's CLI cannot reveal an existing secret, so
+reusing an existing key requires pasting its secret. Secrets travel to the
+remote only on stdin, are never put in argv, reports, notices, logs or config,
+and are dropped on success; if Apply fails the chosen/newly-created secret is
+retained in memory so the next Apply retries the same key, and it is cleared
+on success, Update, closing the workspace or removing that key. When Apply
+needs a key, a menu offers: create a key named after the host alias (default),
+create with a custom name, or pick an existing key and paste its secret.
+Pressing k opens the same menu for the next Apply.
+
+All network-touching operations are proxy-first: when the remote proxy env from
+the net channel is usable, installs, updates, downloads and model refreshes
+use it and retry directly if the proxy route fails; otherwise they run directly
+with inherited proxy variables explicitly unset. Gateway-key listing/creation/
+removal and local provider calls stay on this Mac. The daemon unit is never left with
+a temporary install proxy. `t` runs `magpie tui` with a TTY after temporarily
+restoring the terminal; if the daemon is not active the TUI may install or
+start Magpie's service on exit, so a confirmation warns first. The Magpie
+update action asks for confirmation and restarts the remote Magpie.
 On a terminal it watches with a per-host cadence ({interval}s while active,
 slower when idle); --once prints one snapshot. Pipes and --json always take
 one snapshot.
@@ -701,10 +764,6 @@ Options:
       --min-free=SIZE   free-VRAM floor for ranking and --need
       --need=SPEC       job need: 40G (one card) or 4x40G (four same-model cards)
       --total=SIZE      total free VRAM needed on one host, split across cards
-      --from=+30m       `when`: first window starts this far from now (default +30m)
-      --step=2h         `when`: spacing between window starts (default 2h)
-      --duration=4h     `when`: reservation length in every window (default 4h)
-      --horizon=24h     `when`: stop generating windows beyond this (default 24h)
       --max-util=PCT    only cards at or below PCT% utilization
       --same-model      multi-card groups use one GPU model (default)
       --any-model       allow mixed models in a multi-card group
@@ -715,7 +774,7 @@ Options:
       --ssh=CMD         ssh executable to run (default: ssh)
       --ssh-config=PATH ssh_config to read instead of ~/.ssh/config
       --roles=PATH      mount-role override file
-      --config=PATH     local display config (pin/layouts/reservation)
+      --config=PATH     local display config (pin/layouts/proxy/magpie)
       --debug           print SSH diagnostics into error text
       --no-color        disable ANSI colors (--color forces them)
       --width=N         override terminal width
@@ -726,15 +785,30 @@ Options:
 Environment:
   REMOTE_STATE_SSH_CONFIG    ssh_config path
   REMOTE_STATE_ROLES         role pattern file
-  REMOTE_STATE_CONFIG        display config (pin/layouts/reservation)
+  REMOTE_STATE_CONFIG        display config (pin/layouts/proxy/magpie)
   REMOTE_STATE_SSH           ssh executable (default: ssh)
   REMOTE_STATE_PIN           comma-separated aliases to put first
   REMOTE_STATE_CONNECT_TIMEOUT / REMOTE_STATE_PROBE_TIMEOUT
   REMOTE_STATE_INTERVAL / REMOTE_STATE_OFFLINE_RETRY / REMOTE_STATE_DISK_INTERVAL
+  REMOTE_STATE_LAUNCH_AGENTS  override ~/Library/LaunchAgents (net services)
+  REMOTE_STATE_LAUNCHCTL      launchctl executable (net services)
   NO_COLOR                   disable colors
 
-Every connection is read-only and uses ClearAllForwardings=yes, so no
-port-forwarding rule from ssh_config is activated by this tool.
+Inspection connections are read-only and use BatchMode=yes,
+ClearAllForwardings=yes and RequestTTY=no, so no port-forwarding rule from
+ssh_config is activated and no remote session is killed. Writes happen only
+after explicit confirmation in interactive views: net (LaunchAgent plist,
+launchctl enable/disable, per-host wrapper script, managed remote proxy
+env/helper blocks and local/remote Magpie service/provider/model actions),
+agent (official installer/package-manager installs and magpie wiring for
+checked agents only). Application configs and unrelated shell lines
+are never touched. LaunchAgent logs live under ~/.local/state/remote-state/logs
+(0700 dir, 0600 files) and Watch mode uses a private unique ControlMaster
+directory under /tmp. Remote proxy.env is rewritten through symlinks atomically
+with mode 0600. Interactive actions are not cross-host transactions: partial
+failures are reported and not rolled back. Gateway-key actions are local.
+One-shot and JSON output
+never perform writes.
 ",
         prog = cfg.prog,
         roles = cfg.roles_file.display(),
@@ -860,54 +934,31 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_relative_offsets() {
-        assert_eq!(fmt_duration(30), "30m");
-        assert_eq!(fmt_duration(60), "1h");
-        assert_eq!(fmt_duration(150), "2h30m");
-        assert_eq!(fmt_duration(240), "4h");
-        assert_eq!(fmt_rel(30), "+30m");
-        assert_eq!(parse_minutes("30m", "--step").unwrap(), 30);
-        assert_eq!(parse_minutes("4h", "--step").unwrap(), 240);
-        assert_eq!(parse_minutes("1h30m", "--step").unwrap(), 90);
-        assert_eq!(parse_minutes("2d", "--horizon").unwrap(), 2880);
-        // A bare number is ambiguous and must be rejected.
-        assert!(parse_minutes("4", "--step").is_err());
-        assert!(parse_minutes("", "--step").is_err());
-        assert!(parse_minutes("4x", "--step").is_err());
-        assert_eq!(parse_relative_min("+1h", "--from").unwrap(), 60);
-        assert!(parse_relative_min("1h", "--from").is_err());
+    fn net_state_binary_name_selects_net_view() {
+        let cfg = Config::parse_from(vec!["net-state".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Net);
+        assert_eq!(cfg.prog, "net-state");
+        let cfg = Config::parse_from(vec!["net-state".to_string(), "net".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Net);
+        let cfg =
+            Config::parse_from(vec!["remote-state".to_string(), "network".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Net);
+        let cfg =
+            Config::parse_from(vec!["remote-state".to_string(), "proxy".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Net);
     }
 
     #[test]
-    fn when_view_generates_windows() {
-        let argv = |args: &[&str]| {
-            let mut v = vec!["remote-state".to_string()];
-            v.extend(args.iter().map(|s| s.to_string()));
-            v
-        };
-        let cfg = Config::parse_from(argv(&[
-            "when",
-            "--from=+1h",
-            "--step=2h",
-            "--duration=3h",
-            "--horizon=8h",
-        ]))
-        .unwrap();
-        assert_eq!(cfg.view, View::When);
-        assert_eq!(
-            cfg.when_windows(),
-            vec!["+1h/3h", "+3h/3h", "+5h/3h", "+7h/3h"]
-        );
-        // The default plan is one day ahead in two-hour steps, 4h long.
-        let cfg = Config::parse_from(argv(&["when"])).unwrap();
-        let windows = cfg.when_windows();
-        assert_eq!(windows.len(), 12);
-        assert_eq!(windows[0], "+30m/4h");
-        assert!(windows.len() <= MAX_WHEN_WINDOWS);
-
-        let bad = Config::parse_from(argv(&["when", "--from=1h"]));
-        assert!(bad.is_err(), "--from needs a leading +");
-        let bad = Config::parse_from(argv(&["when", "--step=4"]));
-        assert!(bad.is_err(), "durations need a unit");
+    fn agent_state_binary_name_and_view_aliases_select_agent_view() {
+        let cfg = Config::parse_from(vec!["agent-state".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Agent);
+        assert_eq!(cfg.prog, "agent-state");
+        for name in ["agent", "agents"] {
+            let cfg =
+                Config::parse_from(vec!["remote-state".to_string(), name.to_string()]).unwrap();
+            assert_eq!(cfg.view, View::Agent);
+        }
+        let cfg = Config::parse_from(vec!["remote-state".to_string(), "net".to_string()]).unwrap();
+        assert_eq!(cfg.view, View::Net);
     }
 }

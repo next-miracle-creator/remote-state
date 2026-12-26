@@ -1,10 +1,11 @@
 # remote-state
 
-A fast, read-only look at every host in your `~/.ssh/config`: which GPUs have
+A fast look (read-only by default, with explicit confirmed actions) at every
+host in your `~/.ssh/config`: which GPUs have
 room, which cards are idle, and where the storage is tight. One SSH round trip
 per host runs a self-contained POSIX `sh` probe; parsing, ranking, layout and
-colours happen locally. There is no agent, daemon, database or private host
-list.
+colours happen locally. The tool itself has no agent, daemon, database or
+private host list.
 
 ```
 shared  /nas0  nfs4  16T free / 43T  63%  · 3 hosts
@@ -68,21 +69,24 @@ connect once with plain `ssh` first. See [Troubleshooting](#troubleshooting).
   free VRAM. This is the "which card can take a job now?" view; `--min-free=40G`
   keeps only cards with at least that much free, and `--max-util=25` adds a
   utilization ceiling. Alias: `avail`.
-- `reserve`: detailed reservation analysis for hosts configured with an `hpc`
-  backend — rules, a per-card NOW vs BOOKABLE table, live owners, current
-  bookings, and a copy-ready command for the configured window. Alias:
-  `reservation`.
-- `when`: scan several future reservation windows (default: +30m, then every
-  2h for a day, 4h long) and report the **earliest** one that can take the
-  requested job, with a per-window table explaining every miss. Aliases:
-  `plan`, `next`.
+- `net`: detailed reverse-SSH service status per host for two independent
+  channels, `proxy` and `magpie` (one host heading with two channel cards
+  below it: local LaunchAgent, tunnel forward, remote readiness/config,
+  listener, end-to-end check, warnings, and a local gateway baseline line).
+  Aliases: `network`, `proxy`.
+- `agent`: read-only agent/Magpie readiness board per host (Magpie install,
+  daemon, tunnel, provider `mac`, gateway key and the four supported agent
+  CLIs) plus an interactive per-host workspace to install/wire agents through
+  Magpie. Aliases: `agents`; binary name `agent-state`. See
+  [Agents through Magpie (`agent`)](#agents-through-magpie-agent).
 
 `all` and `gpu` show the same card detail; they are sections of one report, not
-an overview/detail pair.
+an overview/detail pair. In their interactive views ↑/↓ selects a host
+(highlighted with `▸`) and `Enter` opens that host's detailed workspace.
 
 The binary name selects a view too: `gpu-state`, `data-state`, `free-state`,
-`reserve-state` and `when-state` behave like
-`remote-state gpu|data|free|reserve|when`.
+`net-state` and `agent-state` behave like
+`remote-state gpu|data|free|net|agent`.
 
 ## Who is using a card
 
@@ -167,7 +171,7 @@ gpu-d  30+30+20G short 5G
 A host is green when its free VRAM covers the total; a yellow line says how much
 is short. `--max-util` removes saturated cards from the pool. The free view
 puts this table above the per-card ranking; `all`/`gpu` add `TOTAL 80G: 2×40G`
-to the host heading. The split is a plan, not a reservation: it ignores
+to the host heading. The split is a capacity plan, not a scheduling guarantee: it ignores
 NUMA/PCIe topology and interconnect, and it does not verify that the job can
 actually span those cards.
 
@@ -228,6 +232,18 @@ pin gpu-a gpu-b
 
 # layout <alias> [<profile>] <label>=<path> [<label>=<path> ...]
 layout gpu-a A100 projects=/work datasets=/datasets/train
+
+# reverse-SSH proxy conventions (local LaunchAgent label prefix <label>.<alias>)
+proxy label com.example.remote_proxy
+proxy upstream 127.0.0.1:7897
+proxy port-base 27890
+proxy remote-env .config/proxy.env
+
+# Magpie tunnel conventions (independent channel, same label convention)
+magpie label com.example.remote_magpie
+magpie upstream 127.0.0.1:3425
+magpie remote-port 34250
+magpie port gpu-a 34251
 ```
 
 `pin` sets the default order when `--pin` / `REMOTE_STATE_PIN` is absent. A
@@ -235,107 +251,618 @@ layout gpu-a A100 projects=/work datasets=/datasets/train
 path with its free space, and the `data` view adds the labels below that host's
 mount rows. A path resolves to its containing mount, so `/datasets/train`
 reports the free space of `/datasets`. A tight `CODE` or `DATA` mount that is
-not already covered by a configured path is still reported. Unknown directives
+not already covered by a configured path is still reported. `proxy` sets the
+local LaunchAgent label prefix (`<label>.<alias>`), the local upstream endpoint
+a tunnel must point at, the base port for future service assignments, and the
+remote proxy env file path relative to the remote home directory. Its defaults
+are generic (`local.remote-state.proxy`, `127.0.0.1:7897`, `27890`,
+`.config/proxy.env`). `magpie` configures the label prefix for the local
+Magpie tunnel LaunchAgent, the local Magpie endpoint checked via `GET
+/api/hello`, the default remote loopback port for new tunnels, and per-host
+`magpie port <alias> <port>` overrides. Its defaults are generic
+(`local.remote-state.magpie`, `127.0.0.1:3425`, `34250`). Unknown directives
 are ignored, so an older binary can read a newer file.
 
-## Reservation backends
+## Reverse-SSH network services (`net`)
 
-Some clusters do not let you use a GPU merely because it is idle: you must hold
-a reservation for a time window. On those hosts the **bookable** figure is the
-truth, and hardware-free VRAM is misleading — a card can show 80G free and 0G
-available because somebody else already booked it.
+`remote-state net` (also `net-state`, `network`, `proxy`) covers a common
+laptop-to-cluster setup in two independent channels: **proxy** (a local proxy
+endpoint forwarded for `proxy_on`) and **magpie** (a local Magpie gateway
+forwarded for the remote Magpie service). Each channel has its own local
+LaunchAgent, tunnel, remote readiness and actions; acting on one never touches
+the other. A local gateway baseline line at the top of the view checks the two
+Mac-side endpoints once (`proxy` upstream TCP reachability and Magpie
+`/api/hello` identity plus version). One combined read-only SSH probe per host
+covers both channels when either service is installed, and uses `--noproxy
+'*'` so ambient proxy settings are never inherited. The title counts `proxy`
+and `magpie` separately.
 
-Opt in per host, in the local config:
+### Proxy channel
 
-```text
-reservation gpu-a hpc window=+1h/4h
+A local LaunchAgent runs `ssh -R` so a local proxy endpoint (for example a
+SOCKS/HTTP proxy on the laptop) is reachable at a loopback port on the remote
+host. The remote env file merely describes that endpoint; helper functions or
+applications opt in explicitly. The tunnel does not change the server's
+default network path, so two questions are kept separate:
+
+- **Is `proxy_on` actually usable?** This is the primary answer. A successful
+  session needs a remote env file that declares a loopback proxy port, a
+  listener on that port, and an HTTPS request to
+  `https://www.google.com/generate_204` through the declared proxy returning
+  HTTP 204. If all of that works, the host is `ok` — even if the local
+  LaunchAgent is stopped or crash-looping because an older tunnel still serves
+  the remote port. Local service state is shown as a diagnostic, not a veto.
+- **If `proxy_on` is not usable, why?** A running service with a failed check,
+  timeout, SSH failure or configuration warning means the forwarding service
+  is up but the proxy path or its configuration needs attention. A stopped
+  service (or a remote check showing no usable tunnel) means the forwarding
+  service itself is not active. No plist at all is `none`/missing.
+
+One read-only remote probe runs for every installed service (both running and
+stopped) because a stopped LaunchAgent may still have a live tunnel; hosts with
+no plist are not probed. The probe reads the configured env file and its
+loopback port, checks which address the tunnel port listens on, and performs
+the HTTPS check. Configuration problems (missing env, env/tunnel port
+mismatch, exposed non-loopback listener, unexpected tunnel upstream, plist
+error) are marked with a yellow warning and a note explaining why; a missing
+env is not `ok` even if the tunnel port itself answers, because `proxy_on`
+would have nothing to source. A non-loopback listener (`0.0.0.0:PORT` or
+`[::]:PORT`) stays a warning even when the end-to-end check passes: `proxy_on`
+works, but the remote `sshd` has bound the forwarded port on all interfaces
+(for example `GatewayPorts yes`), so `127.0.0.1:PORT` is reachable from the
+remote network. With `GatewayPorts yes` the server ignores the client's
+`-R 127.0.0.1:...` bind address; making it loopback-only requires changing the
+server's `sshd_config`. The warning note says so explicitly instead of looking
+like a failed tunnel.
+
+State is read once at startup: local LaunchAgent state once, then one baseline
+remote check per installed service (asynchronously, so `net` columns fill in
+as checks finish). Pressing `r` rereads local LaunchAgents and rechecks the
+installed services once. Nothing is polled on a timer — neither local
+LaunchAgent state nor the network — so launchd crash-loop retries do not make
+the view flap; forwarding is stable once working. All of this inspection is
+read-only. Active changes happen only through the explicit, confirmed actions
+described below, and only in the interactive `net` view (never in `--once`,
+`--json` or other views).
+
+### Magpie channel
+
+The `magpie` channel follows the same independent tunnel pattern, but its
+readiness has three layers. A local LaunchAgent forwards a remote loopback
+port to the local Magpie endpoint; the tunnel itself is checked with `GET
+/api/hello` expecting HTTP 200 with a Magpie identity, and the remote side is
+checked read-only for whether `magpie` is installed and running (with its
+version) and whether the remote `mac` provider points at the tunnel loopback
+port.
+
+- `ok`: the tunnel is reachable, remote Magpie is running, and the `mac`
+  provider points at the tunnel when detectable (an unknown provider does not
+  hard-fail). A local LaunchAgent that is stopped or crash-looping is still
+  diagnosed separately, and an older tunnel that still serves the tunnel port
+  keeps the check passing.
+- `warn`: the tunnel is reachable but remote Magpie is missing or not running,
+  the `mac` provider is missing or points elsewhere, or a configuration warning
+  exists (for example an exposed non-loopback listener, a local tunnel
+  upstream/port mismatch, or a plist error). Working tunnel with remote Magpie
+  not ready is a warning, never a red failure.
+- `fail`: the tunnel check timed out, failed, or SSH failed while the local
+  service is running.
+- `none` / `unchecked`: no local LaunchAgent, or installed but not checked yet.
+
+The `net` view groups each host under a single heading and shows its two
+channel cards beneath it (proxy first, then magpie). The host alias is not
+repeated on the cards; `proxy` and `magpie` are bold card titles with their
+coloured detailed-health glyph. The SERVICE/TUNNEL/REMOTE/LISTEN/REACH/CHECKED
+columns stay aligned across cards; REMOTE shows the remote proxy env/port for
+proxy and the remote Magpie version/readiness for magpie. A channel with no
+local service collapses to its title and `none`.
+
+```
+local  proxy 127.0.0.1:7897 ✓   ·   magpie 127.0.0.1:3425 ✓ 0.1.6776
+  CHANNEL    SERVICE TUNNEL                REMOTE           LISTEN           REACH               CHECKED
+▌ gpu-a
+  proxy ✓    running 27894→127.0.0.1:7897  :27894           127.0.0.1:27894  ok 204 14ms         10:42:07
+  magpie ✓   running 34250→127.0.0.1:3425  0.1.6776         127.0.0.1:34250  ok 200 12ms         10:42:07
+
+▌ gpu-b
+  proxy ✗    running 27895→127.0.0.1:7897  :27895           127.0.0.1:27895  timeout             10:42:07
+  magpie –   none
+
+▌ gpu-c
+  proxy ✓    stopped 27896→127.0.0.1:7897  :27896           127.0.0.1:27896  ok 204 31ms         10:42:07
+  magpie !   running 34250→127.0.0.1:3425  stopped          0.0.0.0:34250    ok 200 20ms         10:42:07
+  ! remote magpie is not running
 ```
 
-The probe then runs only read-only queries on that host: `hpc info`,
-`hpc status`, `hpc list --all --active`, and — when a window is configured —
-`hpc avail --start +1h --duration 4h`. A host without the directive is never
-queried, even if an unrelated `hpc` binary exists there.
+`gpu-c` illustrates the distinction: its LaunchAgent is stopped (and its
+last launch error may say the remote port forwarding failed), but the older
+tunnel still serves the port, so `proxy_on` works and the host counts as `ok`.
+Warning and SSH-error notes appear inside the affected channel card below its
+row; a stopped service also shows the last meaningful line from its
+LaunchAgent stderr log when one is available (for example `remote port
+forwarding failed for listen port 27896`). On narrow terminals each channel
+card becomes a short block under the host heading (bold channel name, glyph,
+service/pid, then wrapped tunnel/remote/listen/reach/checked fields). The title counts `ok`, `warn`, `fail`, and any
+`unchecked`, `stopped`, `none` (so `stopped` means stopped *and* not usable);
+the legend spells out `✓ usable`, `✗ failed`, `! warning`, `? unchecked`, `off
+stopped`, `– no service`.
 
-`remote-state reserve gpu-a` prints the rules, the two memory figures side by
-side, the live owner, and every active/upcoming booking:
+### Interactive actions (`net` watch only)
 
-```text
-gpu-a  node-a1  8c  load 3.10
-  reservation  user alice  ·  window +1h/4h · 12-13 22:00→12-14 02:00
-  rules  reservation required on GPU 1-7 · no reservation needed on GPU 0 ·
-         ≤2 GPUs without an auth code · min 40G per reservation on GPU 2-7 ·
-         max 40G per reservation on GPU 1 · below 50% util for 60m may be
-         reclaimed · 15m grace after a booking ends
-  GPU MODEL          NOW (hardware)             BOOKABLE (window)        STATUS
-  0   A800 80G       0G used 80G free     0%    80G / 80G                no reservation needed
-  1   A100 80G      40G used 41G free    55%    48G / 80G res 32G        bookable (min 40G)
-  3   A100 80G       0G used 80G free     0%     0G / 80G res 80G        window full
-  GPU1 top 15G  container train-vlm  ·  pid 1488643
-  other bookings
-      GPU3 80G 12-13 14:30→12-14 14:00 active  bob  preprocessing
-  analysis  bookable: GPU0 80G · GPU1 48G
-  analysis  suggested (read-only; not executed): hpc reserve --gpu 1 --mem 40 \
-            --start +1h --duration 4h --reason '<why>'
-  next  booking grants permission, not a process. After booking, run your job
-        with --gpus device=<index>.
+Select a `(host, channel)` card with `↑`/`↓` (or `j`/`k`; `g`/`G`/Home/End
+jump to the ends). The selected channel card and its notes are highlighted
+with the same theme-aware fill and `▸` marker used elsewhere. Keys act only on the
+selected channel; the confirmation dialog and busy overlay name the channel.
+
+- `i` or `Enter`: **install / repair** the selected channel's local service
+  (so `proxy_on` works for proxy, or the Magpie tunnel is usable for magpie).
+- `s`: **stop** the selected local forwarding service, keeping its plist and
+  configuration so it can be resumed later.
+- `u`: **uninstall** the selected channel (proxy: stop and remove local plist
+  plus managed remote proxy block/helpers; magpie: stop and remove local plist
+  plus managed wrapper only).
+
+Each key opens a confirmation dialog showing the host, channel, current state,
+chosen port, exact steps and any warning; `Enter` confirms and `Esc` cancels.
+Only one operation runs at a time (global busy lock); while it runs a spinner
+box is shown and all keys (including quit and `r`) are locked until the real
+end-to-end check finishes. Results stale for the acted channel are ignored by
+per-channel sequence numbers; the other channel is never mutated. After
+acting, the result updates that host directly and appears as a footer notice.
+Actions are not available in one-shot or JSON output.
+
+**Install / repair (Ensure)** is an idempotent convergence action, not a blind
+reinstall:
+
+1. If `proxy_on` is already usable (`ok`) and the running service already uses
+   the per-host wrapper, it only reruns the end-to-end check and changes no
+   files. A stopped LaunchAgent in front of a still-working older tunnel is
+   left untouched. A running service whose LaunchAgent still runs `ssh`
+   directly is upgraded to the wrapper.
+2. Otherwise it first scans the remote listeners. A valid existing tunnel port
+   is reused when free (restarting the local service on that port if needed).
+   If the plist is missing or malformed, does not use the wrapper, points at a
+   different upstream, or its port is occupied by a lingering remote listener,
+   it picks a fresh port from `proxy port-base` upward that is not used by any
+   local LaunchAgent or remote listener. It never kills remote `sshd` sessions
+   to free a port.
+3. It installs the per-host wrapper `~/.local/bin/ssh-<alias>` (mode 755):
+   `#!/bin/sh` followed by `exec -a ssh-<alias> <resolved-ssh> "$@"`, matching
+   the naming convention of existing forwarding services so the process shows
+   up as `ssh-<alias>` rather than plain `ssh`. An existing unmanaged file at
+   that path is never overwritten (the action fails and asks you to move it
+   aside). It then writes the local LaunchAgent atomically to
+   `~/Library/LaunchAgents/<label>.<alias>.plist` (label `<label>.<alias>`),
+   with `ProgramArguments[0]` pointing at that wrapper and the resolved
+   wrapper's `ssh` executable receiving the absolute `ssh_config` path,
+   `-a -x -NT -S none`, `BatchMode=yes`, `ExitOnForwardFailure=yes`,
+   keepalives, `StrictHostKeyChecking=accept-new` and
+   `-R 127.0.0.1:<port>:<upstream> <alias>`, with `KeepAlive`, `RunAtLoad`,
+   `ProcessType=Background`, `ThrottleInterval=10`, and logs at
+   `~/.local/state/remote-state/logs/proxy-<label>.{out,err}.log`. The log
+   directory is created/forced to mode 0700 and both log files are pre-created
+   mode 0600 before launchd starts (never world-readable files under `/tmp`).
+4. It runs `launchctl enable gui/<uid>/<label>`, `bootout` (if already loaded),
+   `bootstrap gui/<uid> <plist>` and falls back to `kickstart -k` if needed.
+5. It writes the remote managed proxy block to `~/<remote-env>` (mode 600)
+   with loopback `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` and matching
+   uppercase variables at the chosen port, and installs `proxy_on`,
+   `proxy_off` and `proxy_status` helper functions in `~/.bashrc`. The block is
+   bounded by `# >>> remote-state proxy >>>` / `# <<< remote-state proxy <<<`
+   in the env file and `# >>> remote-state proxy helpers >>>` /
+   `# <<< remote-state proxy helpers <<<` in `.bashrc`; existing blocks and the
+   legacy `# >>> proxy helpers >>>` block are replaced in place. Other lines
+   are preserved. Rewrites follow symlinks (`~/.bashrc` or the env file may
+   point into a dotfiles repository), keep the symlink itself, write atomically
+   through a same-directory temporary file, and skip identical content.
+   `.bashrc` keeps the target's original mode and its first change keeps a
+   one-time backup at `<resolved .bashrc>.rs-backup` with the original mode;
+   cleaning only touches `.bashrc` when the managed helper block is actually
+   present, so an unrelated file is left byte-for-byte untouched (no backup,
+   no mtime change). The env target is always mode 0600 (even when content is
+   unchanged); configure and clean follow a symlink and never replace it.
+   Cleaning a regular generated env file removes it when only comments/proxy
+   assignments remain; a symlinked env keeps both link and target, writing
+   back the cleaned content (or an empty file) instead of deleting the
+   dotfiles target. Nothing is auto-sourced: `proxy_on` is still an explicit
+   opt-in. Application configs are never modified.
+6. It waits for the tunnel and runs the real HTTPS 204 check, then returns
+   fresh local and remote state. A failed verification is reported with the
+   probe reason and warnings; it is not hidden behind a launchctl success code.
+   If the check passes but a configuration warning remains (for example an
+   exposed remote listener), the result is a yellow warning whose notice reads
+   `proxy_on usable on :PORT with warning: ...` — the tunnel itself is working.
+
+**Stop** runs `launchctl disable` and `bootout` for the service, keeps both the
+plist and the remote proxy config for a later `i`/`Enter`, and checks `proxy_on`
+afterward. If an older tunnel still makes it usable, the host correctly stays
+`ok` while the notice warns that the local service is stopped.
+
+**Uninstall** stops the service, removes the managed proxy block and helper
+functions from the remote host first (keeping the local plist if SSH fails so
+uninstall can be retried), then removes the local plist and the managed
+`~/.local/bin/ssh-<alias>` wrapper (an unmanaged wrapper file is left alone).
+Unrelated shell lines and application configs stay untouched. Stop and
+uninstall are refused for a host with no installed service.
+
+**Magpie install / repair (Ensure)** is local-only and never changes the proxy
+channel, remote Magpie, its provider configuration or any remote files:
+
+1. If the tunnel is already usable and its local service is valid, it only
+   reruns the read-only probe and changes nothing; an existing plist using
+   direct `ssh` is accepted as valid (no rewrite or restart), while a running
+   direct-`ssh` service is upgraded to the managed wrapper.
+2. Otherwise it reads remote listeners first. The remote port is fixed policy:
+   it is never silently changed. If the configured port is held on the remote
+   host by another listener (and is not this service's own valid tunnel), the
+   action fails with instructions to stop the holder or set `magpie port
+   <alias> <port>` in the local config and update the remote provider manually.
+   It never kills remote SSH sessions.
+3. It writes the per-host wrapper `~/.local/bin/ssh-magpie-<alias>` (mode
+   755) and the LaunchAgent `<magpie label>.<alias>`, forwarding
+   `127.0.0.1:<port>:<magpie upstream>` (default remote port 34250), with
+   `KeepAlive`, `RunAtLoad`, `Background`, `ThrottleInterval=10` and logs at
+   `~/.local/state/remote-state/logs/magpie-<alias>.{out,err}.log` (private
+   0700 directory and 0600 files, created before launchd starts), then starts
+   it with `launchctl`.
+4. It waits for the remote tunnel listener and reruns the real probe. If the
+   tunnel works but remote Magpie is not installed, not running, or its
+   provider is not ready, the outcome is a warning; installing/starting
+   remote Magpie and editing its provider remain manual steps.
+
+**Magpie stop** disables and boots out the local LaunchAgent while keeping the
+plist and wrapper, and reports whether the tunnel still answers. **Magpie
+uninstall** stops it and removes the local plist and managed wrapper; remote
+Magpie, provider and files are never touched.
+
+In `all` and `gpu` each host heading carries compact badges after
+the GPU summary, collapsing each channel's detailed health to "is this channel
+usable?":
+
+```
+▌ gpu-a  max free 47G · 2/2 idle · proxy ✓ · magpie ✓ · node-a1  96c  load 2.4
+▌ gpu-b  max free 50G · 2/8 idle · proxy ✗ · magpie ! · node-b1  384c  load 113.9
+▌ gpu-c  max free 40G · 1/4 idle · proxy – · magpie – · node-c1  64c  load 0.2
 ```
 
-`NOW` comes from the daemon's live sample; `BOOKABLE` is for the configured
-window, with the already-reserved peak beside it. `res 32G` next to `48G / 80G`
-means 32G is already spoken for and 48G remains.
+Both badges use the same glyph semantics:
 
-The same figures feed the rest of the tool: on a backend host, `--need`,
-`--total`, `--check`, the `free` ranking and the watch highlight use usable
-memory — the smaller of bookable and physically free VRAM — and honor each
-card's minimum/maximum reservation size. Taking the minimum matters because
-`available_gb` is a booking limit: a no-reservation card can report its whole
-capacity while another process already occupies part of it. A card whose
-hardware is empty but whose window is fully reserved is not a candidate. On
-hosts without a backend, everything still uses hardware-free VRAM. Future
-windows use `available_gb` alone because live usage there is unknown.
+- `✓` green: usable (detailed `ok`) — proxy_on works, or the Magpie tunnel is
+  reachable with remote Magpie running and the provider pointing at it. This
+  can hold even when the local LaunchAgent is stopped if an older tunnel still
+  serves the remote port.
+- `!` yellow: warning/partial — reachable but degraded, for example an exposed
+  non-loopback listener (proxy_on still works), or a Magpie tunnel that works
+  while remote Magpie/provider is not ready.
+- `✗` red: failed — the check failed or timed out, SSH failed, or the installed
+  service is stopped with no working existing tunnel.
+- `…` dim: installed and not checked yet.
+- `–` dim: no usable service (no LaunchAgent, or stopped with no working
+  tunnel).
 
-The suggested `hpc reserve` line is **printed, never executed**. remote-state
-only ever runs the read-only query commands; it never books, cancels, writes to
-the host, or needs `sudo`. Copy the line and run it yourself when you mean it.
-`--need` suggestions respect the card floor: asking for 24G on a card whose
-minimum reservation is 40G reports that mismatch instead of proposing an
-invalid booking.
+Detailed service, tunnel, readiness, listener and reach data plus warnings are
+also available in `--json` (`remote-state --json net`). Both channels are
+configured with the `proxy` and `magpie` directives described below; adjust
+them to match your own LaunchAgent labels and local endpoints.
 
-### When can I start?
+## Agents through Magpie (`agent`)
 
-Editing `window=+1h/4h` for every guess is tedious. `remote-state when HOST`
-generates a series of future windows and asks the backend about all of them in
-one SSH session. The defaults start at +30m, step every 2h out to 24h, and are
-4h long. Override them with `--from=+30m`, `--step=2h`, `--duration=4h` and
-`--horizon=24h`; at most 48 windows are generated.
+`remote-state agent` (also `agent-state`, `agents`) is the sibling view for
+hosts where coding agents are routed through Magpie's `remote-magpie`
+provider `mac`. The board is read-only: a local gateway baseline line at the
+top, then one host heading followed by three status lines and, when present,
+warnings.
 
-With `--need` or `--total`, it reports the earliest window whose legally
-bookable VRAM can take the job, and prints a copy-ready booking line:
+```
+local  proxy 127.0.0.1:7897 ✓   ·   magpie 127.0.0.1:3425 ✓ 0.1.6776
 
-```text
-$ remote-state when --need=40G gpu-a
-gpu-a  node-a1  8c  load 3.10  GPU max free 80G · 1/2 idle
-  when  12 windows +30m…+22h30m · need 40G
-  earliest  +2h30m · 12-13 23:30 → 12-14 03:30 · fits GPU3
-  booking   hpc reserve --gpu 3 --mem 40 --start +2h30m --duration 4h --reason '<why>'
-  note      printed only; remote commands are never executed
-  #   window    start → end                result
-  1   +30m      12-13 21:30 → 12-14 01:30  GPU4 25G < floor 40G
-  2*  +2h30m    12-13 23:30 → 12-14 03:30  fits GPU3
-  3   +4h30m    12-14 01:30 → 12-14 05:30  fits GPU3 + GPU5
+▌ gpu-a
+  magpie ✓ running 0.1.6896 serve  ·  daemon ✓ active  ·  linger on
+  link ✓ :34250 ok 200 12ms  ·  mac ✓  ·  2 models  ·  key ✓ set
+  agents Claude ✓ mac/auto/demo-fast[1m]  ·  Pi ! CLI missing  ·  Codex –  ·  agy ✓ —  (2/4)
 ```
 
-Each result explains the blocker: below a card's reservation floor, outside its
-min/max reservation size, too few legal cards for a multi-card job, or simply
-full. A window that needs no booking is reported as "run directly on GPU…".
-`when` is always one-shot; watch refresh is disabled so dozens of future windows
-are not re-queried every few seconds.
+- **magpie** — terminal Magpie installed/running/version/role, systemd user
+  service state, whether the unit PATH includes `~/.local/bin`, and whether
+  linger is on. `linger off` is a neutral dim fact, not a warning.
+- **link** — the Magpie tunnel end-to-end `/api/hello` result, whether remote
+  provider `mac` points at this host's tunnel (`http://127.0.0.1:<port>`),
+  the exposed model count, and whether a gateway key is set (never the key).
+- **agents** — the four core harnesses (Claude Code, Pi, Codex and `agy`,
+  Magpie's Antigravity CLI row) always appear, even when absent, followed by
+  every additional detected `magpie ls` row such as OpenCode, VS Code, Qoder
+  or Raycast. Extra rows use the display name Magpie reports and the model
+  column already present in `magpie ls`, so no additional per-agent CLI query
+  is run. Each row shows the detected state and current model read-only, or
+  `! CLI missing` / `–` when absent. Detection is not connection: `magpie ls`
+  also lists harnesses that are not routed through Magpie, and the view never
+  changes routes by itself.
+- Missing/mismatched provider, empty model lists, stopped daemons and
+  `linger off` are shown once in the fact lines; an extra warning line is
+  appended only for state not visible inline (currently daemon proxy-env drift).
+
+The local gateway baseline (`proxy` and `magpie` on this Mac) is the same
+line shown by the `net` view, so a missing local gateway is visible without
+switching views. Long fact lines and hint/legend rows wrap, and very narrow
+terminals clip with `…` instead of overflowing; the legend switches to a
+compact form below 120 columns.
+
+State is collected with the same isolated read-only SSH options as the other
+views (one combined probe per host in watch mode; on-demand for one-shot and
+JSON) and `GL`/`GC`/`GB`/`GM`/`GP` plus agent-specific typed records. The Agent
+board itself never polls the GPU/disk probe; opening a host workspace runs a
+single-host resource probe on demand for the inspected host (see below).
+Nothing is written by `--once`/`--json`.
+
+### Host workspace
+
+The host workspace is the detailed per-host interface, and it opens with the
+same gesture everywhere hosts are listed: select a host with ↑/↓ (or `j`/`k`)
+in `all`, `gpu` or the `agent` board and press `Enter`. It opens on
+`[overview]`; `a` jumps straight to its `agent` section and `n` to its `net`
+section from the `agent` board. A single host heading carries five tabs:
+`[overview]`, `gpu`, `data`, `net` and `agent`. `Tab`, `Shift-Tab` or `←`/`→`
+cycle the tabs, number keys `1`-`5` jump directly, and `Esc` returns to the
+host list you came from. Offline hosts are selectable too so their workspace
+can show the probe error instead of silently doing nothing.
+
+Opening a workspace starts a full on-demand probe for that single host (GPU,
+memory, processes and disks) and keeps it fresh while a resource tab is open
+(`r` refreshes immediately). In `all` and `gpu` the background collector skips
+the focused host, and any in-flight collector result for it is ignored while
+the workspace is open, so the detailed view is never overwritten by a partial
+view-scoped sample. Outside the `agent` board the workspace also fetches the
+host's agent facts on demand when the `overview` or `agent` tab is shown; all
+five tabs therefore work from every host-list view.
+
+The overview shows the local gateway baseline plus system identity/load/RAM,
+GPU availability summary, storage paths, net channel status and the
+agent/Magpie facts together; on it `g`, `d`, `n` and `a` jump to the matching
+section. If the resource probe is still pending the resource sections say so;
+an offline/error host shows the error while the net and agent facts remain
+visible.
+
+- `gpu`: that host's GPU card table and top processes (with `s` sort,
+  `+`/`-` per-card need and `[`/`]` total targets).
+- `data`: that host's mount table and configured layout labels.
+- `net`: that host's two channel cards with the same read-only state and
+  confirmed actions as the `net` view (`i`/`Enter` ensure, `s` stop,
+  `u` uninstall), routed to the workspace host only.
+
+The `agent` tab repeats the local gateway baseline and shows Magpie/link
+facts without duplicating the per-agent summary (the table below is the agent
+list). The four core agent rows and any extra detected `magpie ls` harnesses
+carry checkboxes, each row showing the detected CLI, the current model
+(read-only) and what Apply will wire. Unknown extra harnesses have no
+automated installer: if one is not installed, Apply and the manual guide ask
+you to install it yourself; when it is already detected, Apply wires it with
+`magpie <display name> <model>` only if you explicitly check that row.
+
+**Detection is not connection.** Magpie does not route every detected harness
+through itself, and remote-state does not assume it does. All checkboxes start
+unchecked (nothing is pre-selected based on harness name or on what other rows
+show), and Apply's confirmation lists only the checked rows. Any unchecked
+harness — whether it is a core row such as Codex or `agy`, or an extra row such
+as OpenCode — keeps its existing native or Magpie route untouched; you can
+also choose or change routes in the Magpie TUI (`t`) instead.
+
+- checkboxes start **unchecked** and are transient (closing the workspace or
+  finishing an Apply resets them); `Space` toggles the selected row;
+- `↑`/`↓` or `j` select a row (so `k` is free for the gateway key menu);
+- `m` opens the model picker: default (first `mac/auto/...`, otherwise the
+  first `mac/...` model from provider `mac`) or any exposed `mac/...` model;
+- `k` opens the gateway key menu on this Mac (see below);
+- `a` or `Enter` opens the Apply confirmation;
+- `t` launches `magpie tui` on the remote; if the daemon is not active a
+  confirmation explains that the TUI may install/start the service on exit;
+- `u` opens the Magpie update confirmation;
+- `p` opens the harness proxy panel for this host (see below).
+
+### Harness proxy panel (`p`)
+
+The `p` panel configures outbound proxy settings **for the harnesses
+themselves** (Codex, `agy`, Claude Code). It is independent of Magpie routing
+and Magpie wiring: applying it does not check or change Magpie, the provider,
+the gateway key or agent routes, and it is not part of Apply's normal
+steps. It is available only in the workspace `agent` tab of the `agent` view
+(alias `agent-state`), never in `all`/other views, one-shot or JSON output.
+
+Pressing `p` performs a fresh read-only SSH probe of the three harness configs
+and shows their state: green `✓ configured` when the managed proxy is already
+present (and matches the target port), yellow `~ differs`/`custom`/`warning`
+when values differ or are non-canonical, red `✗ conflict` for an unmanaged
+`agy` alias/function in `~/.bashrc`, and dim `– not configured`. Codex and
+`agy` are checked for set/update by default; Claude Code is listed too but
+starts unchecked. `Space` toggles set/update, `x` toggles remove/revert (a row
+can be set or removed, not both), `r` re-runs the read-only probe, `↑`/`↓`
+select a row, `Enter` opens the confirmation summary, and `Esc` closes.
+
+The confirmation lists the exact file, old values, new canonical values,
+backup behavior, caveats and whether the Codex daemon will be restarted.
+Enter applies, Esc goes back. The target port is taken from the remote proxy
+env (`~/<proxy remote-env>`) or, when that file has no port, from the local
+tunnel LaunchAgent's configured forward port — **tunnel health/reachability is
+not a precondition** and no connectivity check is performed before writing.
+Set/update needs a configured port; removal does not.
+
+- **Codex** — updates `HTTP_PROXY`/`HTTPS_PROXY` (both
+  `http://127.0.0.1:<port>`) and `NO_PROXY` (`localhost,127.0.0.1,::1`) in
+  `~/.codex/.env` (or `$CODEX_HOME/.env`), preserving unrelated lines. The
+  first matching key line is updated in place and duplicate managed keys are
+  dropped; a managed marker block is appended only for missing keys. File
+  mode is 600 and a `.bak-rs-<timestamp>` backup is kept. When a Codex
+  app-server daemon is detected active, the confirmed step also runs
+  `codex app-server daemon restart` after the file change (this interrupts
+  running turns; the script rechecks active state and skips if it is no longer
+  active). No daemon is started automatically.
+- **agy** — installs a managed `agy()` wrapper block in `~/.bashrc` that runs
+  `agy` in a subshell, sources the remote `~/<proxy remote-env>` (so the port
+  follows `proxy.env` automatically), unsets `all_proxy`/`ALL_PROXY` (the
+  shared env file may contain `socks5h://` entries), and execs the real binary
+  found with `type -P agy`. Creation is refused if an unmanaged
+  `alias agy=...` or `agy()` function exists outside the block. The wrapper
+  only affects new or resourced interactive bash shells; non-interactive
+  launchers (IDE/Orca/ssh command) bypass it, and an active `agy server` must
+  be restarted manually in a proxied shell.
+- **Claude Code** — merges the six proxy keys (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `NO_PROXY` and lowercase variants) into the `env` object of
+  `~/.claude/settings.json` using the remote `python3`; all other settings and
+  env keys are preserved. Invalid JSON or a non-object `env` fails without
+  touching the file; mode is preserved (600 for a new file) with a
+  `.bak-rs-<timestamp>` backup. Running sessions pick up the env at start, so
+  restart them to apply changes.
+
+Removal (`x`) removes only what this tool manages: the Codex marker block and
+canonical loopback proxy/`NO_PROXY` lines (custom values are left alone), the
+`~/.bashrc` `agy()` managed block, or the canonical managed proxy keys from
+Claude Code's `settings.json` (custom values and other fields are preserved).
+Each modified file is backed up first; no `sudo` is used.
+
+### Apply
+
+Apply is idempotent and only runs after an explicit confirmation (`Enter`
+confirm, `Esc` cancel); the confirmation shows the exact tunnel target/action
+and a summary of writes. While it runs a spinner overlay locks all keys except
+`Ctrl-C`, which stops the local SSH client and marks the job cancelled; later
+scripts are skipped, and the report explains where the job stopped. The remote
+command already running may still finish or leave partial changes because
+SSH cancellation is not a remote transaction, and nothing is rolled back.
+Finish opens a step-by-step report modal (`Enter`/`Esc`/`q` closes) and
+refreshes the host probe. When any step fails (including cancellation) the
+report lists the failed step's error detail, a non-transactional/partial
+changes note and a secret-free manual continuation guide (the commands and
+`$KEY` placeholder the user can run directly after leaving the TUI); `Ctrl-C`
+in that report leaves the TUI immediately so the user can continue in the
+shell. Checkboxes and model picks are cleared after a job. On a failed Apply
+the gateway key (including the one-time secret of a newly created local key)
+is retained in memory so the next Apply reuses it instead of creating an
+unusable orphan local key; it is cleared on success, Update, closing the
+workspace, removing that key, or leaving the process. The manual guide also
+explains how to create a fresh key for manual use and remove unused local
+keys.
+
+1. **Magpie terminal CLI** — if `~/.local/bin/magpie` is absent, downloads the
+   vendor's official installer over HTTPS only (curl `--proto '=https'
+   --tlsv1.2`, private 0600 temporary file) and runs it with `--tui` (and
+   `--proxy` when a proxy is confirmed). The vendor script is executed as
+   published and is not reviewed, pinned or sandboxed by remote-state; install
+   Magpie yourself first if you want to inspect/pin it.
+2. **Magpie daemon** — runs `magpie daemon install` only if the service is
+   missing/inactive, its PATH lacks `~/.local/bin`, or its recorded proxy env
+   differs. The command environment is rebuilt from scratch with `env -i`,
+   a deliberate PATH (`<magpie dir>:$HOME/.local/bin` plus common user
+   package-manager dirs — bun, volta, pnpm, npm-global, nvm, fnm, asdf, mise,
+   cargo — and standard system dirs), XDG runtime/config vars and proxy
+   variables only when a usable proxy was confirmed. Every remote script
+   prepends the same user dirs to `PATH` because non-login SSH shells often
+   omit them.
+3. **Provider `mac`** — adds it as
+   `magpie provider add remote-magpie - url=http://127.0.0.1:<tunnel-port> id=mac`
+   with the gateway key on stdin when missing (never blindly re-added, since a
+   duplicate id would become `mac-2`; if `provider add` exits with an error but
+   a fresh probe shows the provider now exists, the step is marked recovered
+   and only a missing key/refresh is completed); sets the URL if it points elsewhere;
+   updates the key with `magpie provider key mac -` (stdin) when missing or
+   when a new/existing key was chosen; refreshes models
+   (`magpie provider refresh mac`) after changes or when the list is empty.
+4. **Checked agents only** — installs a missing CLI, then wires it with
+   `magpie <agent> <model>` using the chosen model or default. Claude uses the
+   vendor's official installer script; Codex uses Homebrew cask on macOS or
+   the vendor's official Linux installer; both scripts use HTTPS-only TLS 1.2+
+   downloads and private temp files and are executed as published (not
+   reviewed/pinned by remote-state). Pi tries `bun`, yarn 1, `pnpm`, then
+   `npm` (`@earendil-works/pi-coding-agent`) and refuses a non-writable npm
+   global prefix instead of using `sudo`; `agy` has no automated installer and
+   is reported as a manual step. Unchecked agents are not touched. When at
+   least one checked agent is a supported proxy target that is not installed
+   yet (Codex or Claude Code), the Apply confirmation also asks whether to
+   configure the harness proxy after install (checked by default; `p` toggles
+   it). If Apply succeeds and the agent is verified installed, the same
+   managed proxy configuration runs for the newly installed agents using the
+   configured proxy port (no tunnel health check, no Codex daemon restart).
+   A failed Apply keeps steps that already succeeded; retry Apply or follow the
+   manual guide (no rollback).
+
+### Gateway key menu
+
+The remote provider needs a gateway key. Keys are listed/created/removed
+**on this Mac** through the Magpie CLI (`magpie gateway-key list` / `add
+<name>` / `remove <id>`, with `REMOTE_STATE_MAGPIE` able to point at a
+specific binary). The menu offers:
+
+1. **Create a new key named after the SSH alias** (default) — the secret is
+   printed once by the CLI on this Mac, kept in memory only, and sent to the
+   remote command on stdin. If a local key with that name already exists the
+   menu blocks creation, explains the collision, and points to the existing
+   key below or a custom name.
+2. **Create a new key with a custom name** — validated to 1–64 printable
+   characters and not starting with `-`.
+3. **Existing keys on this Mac** — listed with id, name, state, masked value
+   and access. Magpie's CLI cannot reveal an existing key's secret and this
+   tool never reads Magpie's internal secret files, so choosing an existing
+   key asks you to paste its secret (input is masked as `•`).
+4. **Remove an existing local key** — with an existing key selected in the
+   list, `d`/`Delete` opens a confirmation naming the key/id and then runs
+   `magpie gateway-key remove <id>` in the background. This is local-only: it
+   never changes remote providers or other hosts, removes the key from the
+   list on success, keeps it listed with the error on failure, clears a
+   pending selection for that key, and locks menu keys until the CLI returns.
+   Removing a key that a remote provider still uses will make that provider
+   fail authentication until a new key is set.
+
+The secret is never displayed, logged, written to config, placed in argv, or
+included in notices/reports; failure details are redacted. It moves from the
+menu into the Apply worker thread only. A newly created local key's secret (or
+a pasted existing-key secret) is retained in memory only when Apply fails, so
+the next Apply retries with the same key instead of creating an orphan; it is
+cleared on success, Update, closing the workspace, removing that key, or
+exiting. The key label (not the secret) is shown in the workspace and
+confirmation dialog. If provider `mac` is missing or has no key, Apply opens
+this menu first; if a key was already chosen, Apply reuses it for that
+workspace session. An existing remote key can be kept by choosing no new key
+when it is already set.
+
+### Proxy-first network behavior
+
+Every network operation defaults to the remote proxy and falls back to direct
+when the proxy is not usable:
+
+- The proxy port comes from the `net` view's end-to-end check (`proxy_on`
+  usable, env port known). If the current state has no confirmed proxy, the
+  Apply/Update worker runs one isolated read-only proxy probe before starting.
+- Downloads (Magpie installer, Claude/Codex installers; curl uses `--proto
+  '=https' --tlsv1.2` and a private 0600 temp file, falling back to an
+  exclusive umask-077 noclobber file if `mktemp` is unavailable), `magpie update`,
+  `magpie provider refresh`, agent installers/package managers and
+  `magpie tui` use the confirmed proxy first. On failure or when no proxy is
+  confirmed, they retry directly with every inherited proxy variable unset
+  (`http_proxy`, `https_proxy`, uppercase variants, `all_proxy`, `no_proxy`).
+- Provider add/set/key use the proxy environment when confirmed and a clean
+  direct environment otherwise; add is not retried automatically to avoid
+  duplicate provider ids.
+- `magpie tui` gets the proxy environment only when a proxy is confirmed, and
+  always starts with stale inherited proxy variables cleared.
+
+### Update Magpie
+
+`u` confirms `magpie update [--proxy http://127.0.0.1:<port>]` on the remote
+(up to 10 minutes; proxy-first with direct retry, or direct with proxy
+variables unset when no proxy is confirmed). Magpie verifies the newest
+release and restarts the running service, letting in-flight requests finish.
+A fresh probe afterwards records the before → after version, calls out an
+unchanged version instead of claiming an update, fails if Magpie is not
+running after a successful update, and adds non-fatal notes when the daemon is
+inactive or its proxy env differs from the current proxy (Apply repairs it).
 
 ## Interactive watch
 
 Watch is the default on a terminal; `--once` prints one snapshot and `--json`
-emits one machine-readable snapshot. Arrow keys, PgUp/PgDn, `g`/`G`, `j`/`k`
-and the mouse wheel scroll; `q`/Esc quits.
+emits one machine-readable snapshot. In `all` and `gpu`, ↑/↓ (or `j`/`k`),
+PgUp/PgDn and Home/End (`g`/`G`) select a host, highlighted with `▸`, and the
+list scrolls to keep it visible; `Enter` opens its workspace. The `agent`
+board uses the same selection keys and `Enter`. In other views the same keys
+scroll. The mouse wheel always scrolls; `q`/Esc quits (inside a workspace, Esc
+closes it first).
 
 - `/`: filter by alias, hostname, GPU model or mount. Enter applies, Esc
   cancels, an empty pattern clears. `Ctrl-U` clears the edit line.
@@ -354,11 +881,20 @@ and the mouse wheel scroll; `q`/Esc quits.
   highlight still works without colour. If the terminal cannot report its
   colours (or the 400 ms query times out), the row is underlined instead. A dip,
   an offline host, or changing the target resets the streak, and the marker is
-  stripped when the view is copied with `Ctrl-C`.
+  stripped when the view is copied with `Ctrl-C`. The footer band uses the same
+  palette and ramp at a quieter 1.16:1 contrast step (see Interactive watch).
 - `r`: probe every host immediately and return to the fast cadence.
 - `Ctrl-C`: copy the current view as plain text, excluding offline hosts. The
   footer briefly shows `copied N lines`.
 - `s`: toggle per-host card order by name or free VRAM (not in the free view).
+
+The footer hint/legend band carries a quiet background fill derived from the
+terminal palette, so it stays visually separate from the host content without
+becoming a second highlight. It is the same background-toward-foreground
+luminance ramp as selection, but at a 1.16:1 contrast step instead of the
+selection's 1.5:1; the fill covers both the key hint and the colour legend
+rows. If the terminal cannot report its colours, the footer keeps the plain
+terminal background rather than guessing a fixed colour.
 
 A slow host keeps showing its previous sample; the heading says `probe 1.2s`
 for a slow probe and `stale 30s` when the sample is older than three refresh
@@ -375,16 +911,22 @@ Each host has its own schedule rather than one global round, so a slow host
 never delays everyone else and a refresh never fires every SSH command at the
 same instant:
 
-- While you are interacting, each host is probed every `--watch=SEC` (default
-  5s). After 90s without a key or scroll the interval becomes 3× (capped at
-  30s); the next input returns to the fast cadence. `r` refreshes everything
-  immediately.
+- While you are interacting, GPU viewers (`all`, `gpu`, `free`) probe
+  each host every `--watch=SEC` (default 5s). After 90s without a key or scroll
+  the interval becomes 3× (capped at 30s); the next input returns to the fast
+  cadence. `r` refreshes everything immediately.
+- The disk-only `data` view refreshes on `--disk-interval=SEC` (default 60s,
+  never faster than `--watch`), because filesystem usage does not need
+- `net` and `agent` views do not run a periodic SSH loop at all: they take one
+  read-only baseline probe and refresh only on `r`, after an operation, or
+  when their workspace actions need fresh state.
 - Offline hosts back off exponentially: 30s, 60s, 2m, 4m, then 5m. A success
   resets the backoff.
 - A host whose probe takes longer than the interval is spaced to at most a
   50% duty cycle, and at most 6 probes run concurrently. Startup probes are
   staggered over ~1.2s.
-- Disk stats are cached for 60s per host (`REMOTE_STATE_DISK_INTERVAL`).
+- Disk stats are cached for `--disk-interval=SEC` (default 60s,
+  `REMOTE_STATE_DISK_INTERVAL`) per host even inside GPU views.
 
 ## JSON
 
@@ -401,8 +943,7 @@ changes meaning or disappears.
     "hosts_online": 11,
     "gpu_count": 96,
     "idle_gpus": 23,
-    "max_free_mib": 49145,
-    "max_bookable_mib": 49145
+    "max_free_mib": 49145
   },
   "hosts": [
     {
@@ -413,9 +954,6 @@ changes meaning or disappears.
       "gpu_count": 1,
       "max_free_mib": 49145,
       "pool_free_mib": 49145,
-      "max_bookable_mib": 49145,
-      "pool_bookable_mib": 49145,
-      "reservation": null,
       "idle_gpus": 1,
       "gpus": [
         {
@@ -423,13 +961,6 @@ changes meaning or disappears.
           "name": "NVIDIA RTX 8000",
           "free_mib": 49145,
           "avail_mib": 49145,
-          "bookable_mib": null,
-          "bookable_now_mib": null,
-          "reserved_mib": 0,
-          "capacity_mib": 0,
-          "needs_reservation": false,
-          "min_reserve_mib": 0,
-          "max_reserve_mib": 0,
           "headroom": "idle",
           "util": 0,
           "mem_used_mib": 33031,
@@ -446,25 +977,53 @@ changes meaning or disappears.
 }
 ```
 
-Each GPU also carries `free_mib` (hardware; null on shared-memory Jetsons),
-`avail_mib` (what a new job may take: `bookable_mib` when a reservation backend
-answered, else `free_mib`), and `headroom` (`idle` / `warm` / `busy` /
-`unknown`). Backend fields are `bookable_mib` for the configured window,
-`bookable_now_mib` for the whole horizon, `reserved_mib`, `capacity_mib`,
-`needs_reservation`, `min_reserve_mib` and `max_reserve_mib`.
+Each GPU also carries `free_mib` (null on shared-memory Jetsons), `avail_mib`
+(what a new job may take; equal to `free_mib`), and `headroom` (`idle` /
+`warm` / `busy` / `unknown`).
 
-Each online host summarises `gpu_count`, `max_free_mib` and `pool_free_mib`
-(hardware), `max_bookable_mib` and `pool_bookable_mib` (what `--total` pools),
-and `idle_gpus`. `probe_ms` is the end-to-end SSH probe time. Offline hosts have
-zero/null availability fields. A backend host also has a `reservation` object
-with `user`, `window`, `window_start`, `window_end`, `rules` (required/free GPU
-lists, auth threshold, reservation size range, low-util reclaim rule, grace
-period), `bookings` (every active/upcoming record, each with a `mine` flag) and
-`windows` (every queried future window with its own per-GPU `available_gb` and
-`needs_reservation`, so a planner can reproduce the `when` ranking).
+Each online host summarises `gpu_count`, `max_free_mib`, `pool_free_mib` and
+`idle_gpus`. `probe_ms` is the end-to-end SSH probe time. Offline hosts have
+zero/null availability fields.
 Each `procs` entry carries `pid`, `user`, `mem_mib`, `cmd`, the card index in
 `gpu`, and the Docker `container` / `container_id` when they could be resolved
 (`"-"` otherwise).
+
+The root also has a `local` object with the baseline gateway checks:
+`checked`, `proxy` (`upstream`, `reachable`, `detail`) and `magpie` (`upstream`,
+`reachable`, `version`, `detail`).
+
+Each host also includes a `proxy` object (or `null` when the view does not
+collect proxy state): `health` (`ok` / `warn` / `fail` / `unchecked` /
+`stopped` / `missing`), `service` (`status`, `installed`, `running`, `label`,
+`pid`, `plist`, `program`, `forward` with raw/bind/port/upstream, `error` and
+`last_error` from the LocalAgent stderr tail when stopped),
+`env` (`present`, `port`), `listeners` (`port`, `address`), `reach` (`state`,
+`http_code`, `latency_ms`, `detail`), `ssh_error`, `checked_at`, `checking` and
+`warnings`. Installed services, including stopped ones, are probed, so a
+stopped service can have `health: "ok"` together with `service.status:
+"stopped"` when an older tunnel still makes `proxy_on` work. Missing services
+(no plist) are not probed and have `env: null` and an `unchecked` reach state.
+
+A parallel `magpie` object carries the independent channel: `health` (`ok` /
+`warn` / `fail` / `unchecked` / `stopped` / `missing`), `service` (same shape
+as proxy), `tunnel_port`, `listeners`, `reach` (the tunnel's `/api/hello`
+check), `remote` (`installed`, `running`, `version`, `provider` as
+`points` / `mismatch` / `missing` / `unknown`, `provider_detail`), `ssh_error`,
+`checked_at`, `checking` and `warnings`. The existing proxy schema and
+`schema_version: 1` are preserved.
+
+An `agent` object is included only for the `agent` view (otherwise `null`):
+`checked_at`, `checking`, `ssh_error`, `magpie` (`installed`, `running`,
+`version`, `role`, `binary`), `daemon` (`installed`, `state`, `active`,
+`proxy_port`, `path_ok`, `linger`), `tunnel` (`port`, `reachable`, `reach`
+with state/http_code/latency_ms), `provider` (`id`, `state` as `points` /
+`mismatch` / `missing` / `unknown`, `root`, `expected_root`, `key_set`,
+`models`, `fetched`), `proxy` (`usable_port` or `null` for proxy-first
+decisions), `warnings`, and `agents` (the four core rows plus any extra
+`magpie ls` harnesses, each with `id`, `name`, `detected`, `cli_missing`,
+`current_model`). Extra row ids are slugs derived from the display name (for
+example `opencode`, `vs-code`); Apply uses the display name as the Magpie
+selector. Gateway key secrets and masked values are never serialized.
 
 ## GPU display and colours
 
@@ -472,22 +1031,15 @@ On a wide terminal every host renders as a small table with one column header
 and one row per card:
 
 ```
-  GPU   MODEL       FREE  BOOK  UTIL             VRAM             TEMP   PWR
-  GPU1  A100 80G  40G/80G  24G  ██████████ 100%  ████░░░░░░  46%   67C  316W
+  GPU   MODEL       FREE        UTIL             VRAM             TEMP   PWR
+  GPU1  A100 80G  24G/80G  ██████████ 100%  ████░░░░░░  46%   67C  316W
 ```
 
 The columns are ordered by what the tool answers. Capacity comes before
 activity: the first thing after the card identity is how much a new job can
 use.
 
-- `FREE`: VRAM still available on that card, right-aligned and bold. In the
-  `free`/`--need` ranking this is the figure the ranking uses: bookable VRAM on
-  a reservation-backend host, hardware-free VRAM elsewhere.
-- `BOOK`: usable bookable VRAM on reservation-backend hosts, shown only when
-  it differs from hardware-free VRAM. It is already capped by physically free
-  memory, so `FREE 50G` beside `BOOK 40G` means only 40G of that 50G can
-  actually be booked. When it differs, `BOOK` is the figure that matters and
-  `FREE` drops back to body weight.
+- `FREE`: VRAM still available on that card, right-aligned and bold.
 - `UTIL`: percent of time the GPU was busy. The bar's filled cells use the
   activity colour (green idle, yellow warm, red busy).
 - `VRAM`: fraction of that card's memory in use. Memory has its own scale
@@ -512,8 +1064,7 @@ Typography follows a three-level hierarchy, and weight means importance rather
 than decoration:
 
 - **Primary (bold):** the host alias, the host's `max free` amount, each card's
-  `FREE` figure (or `BOOK` when it is the true usable figure), and the
-  `need`/`free cards` headings.
+  `FREE` figure, and the `need`/`free cards` headings.
 - **Secondary (body weight):** model names, percentages, process owners,
   process memory, disk amounts and mount paths. These explain or qualify the
   answer.
@@ -529,8 +1080,8 @@ to a legible grey and can still be brightened back by a user's own theme.
 Structural chrome — rules, empty bar cells, dividers, separators — is one step
 further out: SGR 2 (`\x1b[2m`), which is a de-emphasis, not a hue. Structural
 chrome therefore never competes with data. Cyan is reserved for structure that
-you act through or read across (`▌` gutters, the header, the reserve table
-headers). Green, yellow and red are reserved for thresholds only.
+you act through or read across (`▌` gutters, the header). Green, yellow and
+red are reserved for thresholds only.
 
 Status colour is applied only to thresholds, never to all text in a row: the
 disk amount stays body text while its percentage turns yellow/red. A container
@@ -542,8 +1093,8 @@ Empty bar cells are faint, numeric columns are right-aligned, and the header,
 host gutter (`▌`), rules and disk divider use a single cyan accent so
 structural chrome stays distinct from green/yellow/red status data. Narrow
 terminals fall back to the older inline `util`/`vram` labels and show usable
-VRAM in the inline `free` field (there is no room for a separate BOOK column);
-below 70 columns temperature and power are dropped before anything is clipped.
+VRAM in the inline `free` field; below 70 columns temperature and power are
+dropped before anything is clipped.
 
 The host line leads with the answer: `max free` on any single card, then how
 many cards are compute-idle; hostname, cores and load follow as context. The
@@ -587,27 +1138,58 @@ First match wins; user rules are checked before the defaults.
 
 ## Safety and privacy
 
-Every `ssh` call is `BatchMode=yes`, no agent/X11/TTY/keyboard-interactive,
-and `ClearAllForwardings=yes`, so `LocalForward`/`RemoteForward` rules are
-never activated and cannot collide with sessions already using those ports.
+Every non-interactive `ssh` call is `BatchMode=yes`, no agent/X11/TTY/
+keyboard-interactive, and `ClearAllForwardings=yes`, so `LocalForward`/
+`RemoteForward` rules are never activated and cannot collide with sessions
+already using those ports.
 One-shot probes also pass `ControlMaster=no ControlPath=none`, so they never
-reuse a multiplexed session you already have open. Watch mode uses its own
-private ControlMaster socket directory under `/tmp/rs-<pid>` (mode 0700) and
-exits the masters on quit.
+reuse a multiplexed session you already have open. Watch mode creates a
+fresh private ControlMaster socket directory under `/tmp`
+(`rs-<pid>-<time>-<attempt>`, exclusive create with mode 0700) and exits the
+masters and removes that directory on quit; if it cannot create the private
+directory, probes run without a shared master.
 
 Text received from a host (hostname, GPU model, mount, process name, SSH error)
 is stripped of control characters before rendering or copying, so a remote
 machine cannot inject terminal escape sequences. Host aliases that look like
 ssh options (leading `-`) are ignored.
 
-The tool has no telemetry and makes no network access beyond the `ssh`
-commands it runs. It does not write to remote hosts, register jobs, or inspect
-quotas. Process/container attribution uses reads only (`nvidia-smi`, `/proc`,
-`docker ps`) and Docker access is optional. A reservation backend is opt-in per
-host in the local config; its probe only runs the read-only query subcommands
-(`hpc info`, `hpc status`, `hpc list`, `hpc avail`). remote-state never invokes
-`hpc reserve` or `hpc cancel`, even though the `reserve` view prints a suggested
-command — that line is for you to copy, not for the tool to execute.
+The tool has no telemetry and makes no external network access beyond the
+`ssh` commands it runs and loopback checks of the configured local proxy and
+Magpie endpoints (the Magpie check calls `GET /api/hello` on the loopback
+upstream; `--noproxy '*'` prevents ambient proxy inheritance). It does not
+register jobs or inspect quotas. Process/container attribution uses reads only
+(`nvidia-smi`, `/proc`, `docker ps`) and Docker access is optional. The `net` channel inspection reads local LaunchAgent files and `launchctl
+list`, and its remote probe only reads the proxy env file, `ss`/`netstat`
+listeners, an HTTPS request through the declared proxy, the tunnel's Magpie
+`/api/hello` endpoint, and remote Magpie status/provider output (read-only,
+with `--noproxy '*'`). The `agent` probe adds only read-only Magpie queries
+(`status --json`, `ls`, `<agent> model` for the four core harnesses,
+`provider show mac`), systemd unit state and linger, and never reads Magpie's
+internal secret files. Extra harnesses are discovered from `magpie ls` without
+additional per-agent model queries. The only
+writes are confirmed interactive actions: the `net` actions described above
+(installing/repairing, stopping or uninstalling the forwarding LaunchAgent
+and its `~/.local/bin/ssh-<alias>` (proxy) or
+`~/.local/bin/ssh-magpie-<alias>` (magpie) wrapper, writing/cleaning the marked
+managed blocks in the remote proxy env file and `.bashrc` for the proxy
+channel only, and local launchd changes for Magpie), and the `agent` Apply /
+Update actions (installing/updating Magpie and its daemon unit, adding or
+updating Magpie provider `mac` and its models, installing a checked agent CLI
+through its official installer/package manager, and wiring a checked agent
+through `magpie <agent> <model>`). Gateway key creation and removal happen on
+this Mac through `magpie gateway-key add`/`remove`; the secret is sent to the
+remote over SSH stdin only and never appears in argv, logs, reports or config.
+Proxy/Magpie LaunchAgent logs live in a private 0700 directory with 0600 files
+under `~/.local/state/remote-state/logs`. Installer downloads are HTTPS-only
+with TLS 1.2+ and private temp files, but vendor installer scripts are run as
+published (not reviewed or pinned). Actions are not cross-host transactions:
+partial failures are reported explicitly and nothing is rolled back; retry the
+idempotent action or use the manual guide. Nothing uses `sudo`. Actions use
+the same isolated `BatchMode` SSH options, never kill remote sessions, never
+modify unrelated application configs (only Magpie's own provider/agent wiring
+via its CLI), and never run without an explicit confirmation. One-shot and
+JSON views never perform actions.
 There is no site-specific host, path, alias, user or booking in the source; use
 `--pin`, `--filter`, the display config, the roles file and `ssh_config` for
 local policy. The display config is read locally and is never sent to a host.
@@ -639,14 +1221,15 @@ local policy. The display config is read locally and is never sent to a host.
 
 Deliberately not included: time-series storage, sparklines, alerting daemons,
 Prometheus export, process termination, job submission, per-container quota
-accounting and `du` scans. They add state or remote writes without helping the
-"what can run now?" decision.
+accounting and `du` scans. They add state or remote writes without helping the "what can run now?"
+decision.
 
 ## Scope
 
-This is a read-only availability tool, not an admin or compliance dashboard.
-It reports aggregate card and disk state; it does not manage jobs, containers
-or users.
+This is primarily an availability and analysis tool, not an admin or
+compliance dashboard. It reports aggregate card and disk state and does not
+manage jobs, containers or users. The only mutating paths are the explicit,
+confirmed interactive `net` and `agent` actions described above.
 
 ## Source layout
 
@@ -660,7 +1243,16 @@ or users.
   width, wrapping and colour thresholds live here.
 - `src/cli.rs`, `src/hosts.rs`, `src/json.rs` — flags, ssh_config discovery,
   machine-readable output.
-- `tests/cli.rs` — end-to-end tests with a fake `ssh`.
+- `src/local.rs`, `src/proxy.rs`, `src/magpie.rs`, `src/net.rs` — local
+  display/proxy/magpie config, LaunchAgent discovery, proxy and
+  Magpie probes, local gateway checks, and health classification.
+- `src/proxy_ops.rs` — confirmed `net` actions for both channels: planning,
+  port choice, plist generation, launchctl lifecycle and managed wrappers
+  (plus managed remote proxy blocks for the proxy channel).
+- `src/agent.rs`, `src/agent_ui.rs`, `src/agent_ops.rs` — agent/Magpie probe
+  and models, board/workspace layouts, and confirmed Apply/Update/TUI
+  operations with proxy-first scripts and stdin-only gateway key transport.
+- `tests/cli.rs` — end-to-end tests with a fake `ssh` and fake LaunchAgents.
 
 ## Development
 
@@ -668,7 +1260,7 @@ or users.
 make            # cargo build --release
 make test
 make check      # fmt --check, tests, clippy -D warnings
-make install    # ~/.local/bin plus the three view symlinks
+make install    # ~/.local/bin plus the view symlinks
 ```
 
 CI runs the same checks on Linux and macOS and verifies the declared MSRV
@@ -704,11 +1296,16 @@ CI runs the same checks on Linux and macOS and verifies the declared MSRV
 ## Environment
 
 - `REMOTE_STATE_SSH_CONFIG`, `REMOTE_STATE_ROLES`, `REMOTE_STATE_SSH`
+- `REMOTE_STATE_CONFIG` — local display config path
 - `REMOTE_STATE_PIN` — comma-separated aliases to put first
 - `REMOTE_STATE_CONNECT_TIMEOUT` (4), `REMOTE_STATE_PROBE_TIMEOUT` (10)
 - `REMOTE_STATE_INTERVAL` (5, active per-host refresh),
   `REMOTE_STATE_OFFLINE_RETRY` (30, first offline backoff),
   `REMOTE_STATE_DISK_INTERVAL` (60)
+- `REMOTE_STATE_LAUNCH_AGENTS` — override `~/Library/LaunchAgents` for the
+  proxy and magpie channels; `REMOTE_STATE_LAUNCHCTL` — override `launchctl`
+- `REMOTE_STATE_MAGPIE` — local Magpie CLI used for `agent` gateway-key
+  list/create/remove (defaults to `~/.local/bin/magpie` or `PATH`)
 - `NO_COLOR`
 
 ## License

@@ -2,10 +2,21 @@
 
 use serde_json::{json, Value};
 
-use crate::model::{dedup_fs, gpu_avail_mib, gpu_free_mib, headroom, Headroom, Host, Roles};
+use crate::magpie::{LocalGateways, MagpieSettings, ProviderCheck};
+use crate::model::{dedup_fs, gpu_free_mib, headroom, Headroom, Host, Roles};
+use crate::proxy::{LocalStatus, ProxySettings, Reach};
 
-pub fn render(hosts: &[Host], roles: &Roles) -> String {
-    let arr: Vec<Value> = hosts.iter().map(|h| host_json(h, roles)).collect();
+pub fn render(
+    hosts: &[Host],
+    roles: &Roles,
+    settings: &ProxySettings,
+    magpie: &MagpieSettings,
+    gateways: &LocalGateways,
+) -> String {
+    let arr: Vec<Value> = hosts
+        .iter()
+        .map(|h| host_json(h, roles, settings, magpie))
+        .collect();
     let online: Vec<&Host> = hosts.iter().filter(|h| h.online).collect();
     let gpu_count: usize = online.iter().map(|h| h.gpus.len()).sum();
     let idle_gpus: usize = online
@@ -18,24 +29,19 @@ pub fn render(hosts: &[Host], roles: &Roles) -> String {
         .flat_map(|h| h.gpus.iter())
         .filter_map(gpu_free_mib)
         .max();
-    let max_bookable_mib = online
-        .iter()
-        .flat_map(|h| h.gpus.iter())
-        .filter_map(gpu_avail_mib)
-        .max();
     let summary = json!({
         "hosts_total": hosts.len(),
         "hosts_online": online.len(),
         "gpu_count": gpu_count,
         "idle_gpus": idle_gpus,
         "max_free_mib": max_free_mib,
-        "max_bookable_mib": max_bookable_mib,
     });
     let v = json!({
         // Increment when an existing field changes meaning or disappears.
         "schema_version": 1,
         "generated_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "summary": summary,
+        "local": local_gateways_json(settings, magpie, gateways),
         "hosts": arr,
     });
     serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into())
@@ -50,7 +56,7 @@ fn headroom_str(h: Headroom) -> &'static str {
     }
 }
 
-fn host_json(h: &Host, roles: &Roles) -> Value {
+fn host_json(h: &Host, roles: &Roles, settings: &ProxySettings, magpie: &MagpieSettings) -> Value {
     let gpus: Vec<Value> = h
         .gpus
         .iter()
@@ -63,17 +69,9 @@ fn host_json(h: &Host, roles: &Roles) -> Value {
                 "mem_total_mib": g.mem_total,
                 // Null for shared-memory devices, which have no VRAM figure.
                 "free_mib": gpu_free_mib(g),
-                // What a new job may actually take. Equals free_mib unless a
-                // reservation backend says part of the card is already spoken
-                // for; `null` never means "unknown" here, only "no hardware".
-                "avail_mib": gpu_avail_mib(g),
-                "bookable_mib": g.bookable_mib,
-                "bookable_now_mib": g.bookable_now_mib,
-                "reserved_mib": g.reserved_mib,
-                "capacity_mib": g.capacity_mib,
-                "needs_reservation": g.reservation_required,
-                "min_reserve_mib": g.min_reserve_mib,
-                "max_reserve_mib": g.max_reserve_mib,
+                // What a new job may actually take (`null` only means no
+                // hardware VRAM figure, for shared-memory devices).
+                "avail_mib": gpu_free_mib(g),
                 "headroom": headroom_str(headroom(g)),
                 "temp_c": g.temp,
                 "power_w": g.power,
@@ -86,10 +84,6 @@ fn host_json(h: &Host, roles: &Roles) -> Value {
     let free: Vec<i64> = h.gpus.iter().filter_map(gpu_free_mib).collect();
     let max_free_mib = free.iter().copied().max();
     let pool_free_mib: i64 = free.iter().sum();
-    let bookable: Vec<i64> = h.gpus.iter().filter_map(gpu_avail_mib).collect();
-    let max_bookable_mib = bookable.iter().copied().max();
-    let pool_bookable_mib: i64 = bookable.iter().sum();
-    let reservation = h.hpc.as_ref().map(reservation_json);
     let idle_gpus = h
         .gpus
         .iter()
@@ -142,13 +136,13 @@ fn host_json(h: &Host, roles: &Roles) -> Value {
                 "gpu_count": gpu_count,
                 "max_free_mib": max_free_mib,
                 "pool_free_mib": pool_free_mib,
-                "max_bookable_mib": max_bookable_mib,
-                "pool_bookable_mib": pool_bookable_mib,
-                "reservation": reservation,
                 "idle_gpus": idle_gpus,
                 "gpus": gpus,
                 "procs": procs,
                 "filesystems": filesystems,
+                "proxy": proxy_json(h, settings),
+                "magpie": magpie_json(h, magpie),
+                "agent": agent_json(h, settings, magpie),
             })
         } else {
             json!({
@@ -165,13 +159,13 @@ fn host_json(h: &Host, roles: &Roles) -> Value {
                 "gpu_count": gpu_count,
                 "max_free_mib": max_free_mib,
                 "pool_free_mib": pool_free_mib,
-                "max_bookable_mib": max_bookable_mib,
-                "pool_bookable_mib": pool_bookable_mib,
-                "reservation": reservation,
                 "idle_gpus": idle_gpus,
                 "gpus": gpus,
                 "procs": procs,
                 "filesystems": filesystems,
+                "proxy": proxy_json(h, settings),
+                "magpie": magpie_json(h, magpie),
+                "agent": agent_json(h, settings, magpie),
             })
         }
     } else {
@@ -189,79 +183,291 @@ fn host_json(h: &Host, roles: &Roles) -> Value {
             "gpu_count": 0,
             "max_free_mib": null,
             "pool_free_mib": 0,
-            "max_bookable_mib": null,
-            "pool_bookable_mib": 0,
-            "reservation": null,
             "idle_gpus": 0,
             "gpus": [],
             "procs": [],
             "filesystems": [],
+            "proxy": proxy_json(h, settings),
+            "magpie": magpie_json(h, magpie),
+            "agent": agent_json(h, settings, magpie),
         })
     }
 }
 
-fn reservation_json(hpc: &crate::model::HpcData) -> Value {
-    let rule = |rules: &[(Vec<i64>, i64)]| -> Value {
-        rules
-            .iter()
-            .map(|(gpus, gb)| json!({"gpus": gpus, "gb": gb}))
-            .collect::<Vec<Value>>()
-            .into()
+fn local_status_str(status: LocalStatus) -> &'static str {
+    match status {
+        LocalStatus::Running => "running",
+        LocalStatus::Stopped => "stopped",
+        LocalStatus::Missing => "missing",
+    }
+}
+
+fn proxy_json(h: &Host, settings: &ProxySettings) -> Value {
+    let Some(p) = &h.proxy else {
+        return Value::Null;
     };
-    let windows: Vec<Value> = hpc
-        .windows
+    let local = &p.local;
+    let service = json!({
+        "status": local_status_str(local.status),
+        "installed": local.status != LocalStatus::Missing,
+        "running": local.status == LocalStatus::Running,
+        "label": local.label,
+        "pid": local.pid,
+        "plist": local.plist.as_ref().map(|path| path.display().to_string()),
+        "program": local.program,
+        "forward": local.forward.as_ref().map(|f| json!({
+            "raw": f.raw,
+            "bind": f.bind,
+            "port": f.port,
+            "upstream": f.upstream,
+        })),
+        "error": local.parse_error,
+        "last_error": local.last_error,
+    });
+    let last = p.remote.last.as_ref();
+    let ssh_error = last.and_then(|l| l.ssh_error.clone());
+    let env = match last {
+        Some(l) if l.ssh_error.is_none() => {
+            json!({"present": l.env_present, "port": l.env_port})
+        }
+        _ => Value::Null,
+    };
+    let listeners: Vec<Value> = match last {
+        Some(l) if l.ssh_error.is_none() => l
+            .listeners
+            .iter()
+            .map(|l| json!({"port": l.port, "address": l.addr}))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (reach_state, http_code, latency_ms, detail) = match last {
+        None => ("unchecked", None, None, None),
+        Some(l) if l.ssh_error.is_some() => ("failed", None, None, l.ssh_error.clone()),
+        Some(l) => match &l.reach {
+            Reach::Unchecked => ("unchecked", None, None, None),
+            Reach::Ok { code, latency_ms } => ("ok", Some(*code), Some(*latency_ms), None),
+            Reach::Timeout => ("timeout", None, None, Some("timeout".into())),
+            Reach::Failed(d) => ("failed", None, None, Some(d.clone())),
+        },
+    };
+    json!({
+        "health": p.health(settings).as_str(),
+        "service": service,
+        "env": env,
+        "listeners": listeners,
+        "reach": {
+            "state": reach_state,
+            "http_code": http_code,
+            "latency_ms": latency_ms,
+            "detail": detail,
+        },
+        "ssh_error": ssh_error,
+        "checked_at": p.remote.checked_at,
+        "checking": p.remote.checking,
+        "warnings": p.warnings(settings),
+    })
+}
+
+/// Optional agent-view object. Null outside the agent view; never contains a
+/// gateway key or any other secret.
+fn agent_json(h: &Host, settings: &ProxySettings, magpie: &MagpieSettings) -> Value {
+    use crate::agent;
+    let Some(state) = &h.agent else {
+        return Value::Null;
+    };
+    let tunnel_port = h
+        .magpie
+        .as_ref()
+        .map(|m| m.tunnel_port(magpie, &h.alias))
+        .unwrap_or_else(|| magpie.port_for(&h.alias));
+    let Some(p) = &state.last else {
+        return json!({
+            "checked_at": state.checked_at,
+            "checking": state.checking,
+            "data": null,
+        });
+    };
+    if let Some(err) = &p.ssh_error {
+        return json!({
+            "checked_at": state.checked_at,
+            "checking": state.checking,
+            "ssh_error": err,
+            "data": null,
+        });
+    }
+    let provider_state = match &p.provider {
+        ProviderCheck::Points => "points",
+        ProviderCheck::Mismatch(_) => "mismatch",
+        ProviderCheck::Missing => "missing",
+        ProviderCheck::Unknown => "unknown",
+    };
+    let agents: Vec<Value> = p
+        .rows_or_core()
         .iter()
-        .map(|w| {
-            let gpus: Vec<Value> = w
-                .gpus
-                .iter()
-                .map(|g| {
-                    json!({
-                        "index": g.index,
-                        "capacity_gb": g.capacity_gb,
-                        "available_gb": g.available_gb,
-                        "reserved_peak_gb": g.reserved_peak_gb,
-                        "needs_reservation": g.needs_reservation,
-                    })
-                })
-                .collect();
-            json!({"start": w.start, "end": w.end, "gpus": gpus})
-        })
-        .collect();
-    let bookings: Vec<Value> = hpc
-        .bookings
-        .iter()
-        .map(|b| {
+        .map(|row| {
             json!({
-                "id": b.id,
-                "user": b.user,
-                "gpu": b.gpu,
-                "memory_gb": b.memory_gb,
-                "start": b.start,
-                "end": b.end,
-                "state": b.state,
-                "reason": b.reason,
-                "mine": b.user == hpc.user,
+                "id": row.id,
+                "name": row.display_name(),
+                "detected": row.installed,
+                "cli_missing": row.cli_missing,
+                "current_model": row.model,
             })
         })
         .collect();
+    let proxy_port = agent::proxy_port_for_remote(h.proxy.as_ref(), settings);
+    let reach = match &p.magpie.reach {
+        Reach::Ok { code, latency_ms } => {
+            json!({"state": "ok", "http_code": code, "latency_ms": latency_ms})
+        }
+        Reach::Timeout => json!({"state": "timeout"}),
+        Reach::Failed(d) => json!({"state": "failed", "detail": d}),
+        Reach::Unchecked => json!({"state": "unchecked"}),
+    };
     json!({
-        "user": hpc.user,
-        "window": hpc.window,
-        "window_start": hpc.window_start,
-        "window_end": hpc.window_end,
-        "windows": windows,
-        "rules": {
-            "reservation_required_gpus": hpc.rules.required,
-            "no_reservation_needed_gpus": hpc.rules.no_reservation,
-            "max_gpus_without_auth": hpc.rules.max_gpus_without_auth,
-            "grace_minutes": hpc.rules.grace_minutes,
-            "low_util_threshold_percent": hpc.rules.low_util_pct,
-            "low_util_window_minutes": hpc.rules.low_util_window_min,
-            "min_reservation": rule(&hpc.rules.min_mem),
-            "max_reservation": rule(&hpc.rules.max_mem),
+        "checked_at": state.checked_at,
+        "checking": state.checking,
+        "ssh_error": null,
+        "magpie": {
+            "installed": p.installed(),
+            "running": p.running(),
+            "version": p.version(),
+            "role": p.role,
+            "binary": p.magpie_bin,
         },
-        "bookings": bookings,
+        "daemon": {
+            "installed": p.daemon_installed,
+            "state": p.daemon_state,
+            "active": p.daemon_active(),
+            "path_ok": p.daemon_path_ok,
+            "proxy_port": p.daemon_proxy_port,
+            "linger": p.linger,
+        },
+        "tunnel": {
+            "port": tunnel_port,
+            "reachable": p.magpie.tunnel_reachable(),
+            "reach": reach,
+        },
+        "provider": {
+            "id": "mac",
+            "state": provider_state,
+            "root": p.provider_root,
+            "expected_root": agent::desired_root(tunnel_port),
+            "key_set": p.provider_key_set,
+            "models": p.provider_models,
+            "fetched": p.provider_fetched,
+        },
+        "proxy": {
+            "usable_port": proxy_port,
+        },
+        "warnings": p.warnings(tunnel_port, proxy_port),
+        "agents": agents,
+    })
+}
+
+fn local_gateways_json(
+    proxy: &ProxySettings,
+    magpie: &MagpieSettings,
+    gateways: &LocalGateways,
+) -> Value {
+    json!({
+        "checked": gateways.checked,
+        "proxy": {
+            "upstream": proxy.upstream,
+            "reachable": gateways.checked && gateways.proxy.ok,
+            "detail": if gateways.proxy.detail.is_empty() { None } else { Some(gateways.proxy.detail.clone()) },
+        },
+        "magpie": {
+            "upstream": magpie.upstream,
+            "reachable": gateways.checked && gateways.magpie.ok,
+            "version": if gateways.checked && gateways.magpie.ok && !gateways.magpie.detail.is_empty() {
+                Some(gateways.magpie.detail.clone())
+            } else {
+                None
+            },
+            "detail": if gateways.checked && !gateways.magpie.ok { Some(gateways.magpie.detail.clone()) } else { None },
+        },
+    })
+}
+
+fn reach_json(reach: Option<&Reach>, ssh_error: Option<&String>) -> Value {
+    let (state, http_code, latency_ms, detail) = match (reach, ssh_error) {
+        (_, Some(err)) => ("failed", None, None, Some(err.clone())),
+        (None, None) => ("unchecked", None, None, None),
+        (Some(Reach::Unchecked), None) => ("unchecked", None, None, None),
+        (Some(Reach::Ok { code, latency_ms }), None) => {
+            ("ok", Some(*code), Some(*latency_ms), None)
+        }
+        (Some(Reach::Timeout), None) => ("timeout", None, None, Some("timeout".into())),
+        (Some(Reach::Failed(d)), None) => ("failed", None, None, Some(d.clone())),
+    };
+    json!({
+        "state": state,
+        "http_code": http_code,
+        "latency_ms": latency_ms,
+        "detail": detail,
+    })
+}
+
+fn magpie_json(h: &Host, settings: &MagpieSettings) -> Value {
+    let Some(m) = &h.magpie else {
+        return Value::Null;
+    };
+    let local = &m.local;
+    let service = json!({
+        "status": local_status_str(local.status),
+        "installed": local.status != LocalStatus::Missing,
+        "running": local.status == LocalStatus::Running,
+        "label": local.label,
+        "pid": local.pid,
+        "plist": local.plist.as_ref().map(|path| path.display().to_string()),
+        "program": local.program,
+        "forward": local.forward.as_ref().map(|f| json!({
+            "raw": f.raw,
+            "bind": f.bind,
+            "port": f.port,
+            "upstream": f.upstream,
+        })),
+        "error": local.parse_error,
+        "last_error": local.last_error,
+    });
+    let last = m.remote.last.as_ref();
+    let ssh_error = last.and_then(|l| l.ssh_error.clone());
+    let live = last.filter(|l| l.ssh_error.is_none());
+    let listeners: Vec<Value> = match live {
+        Some(l) => l
+            .listeners
+            .iter()
+            .map(|l| json!({"port": l.port, "address": l.addr}))
+            .collect(),
+        None => Vec::new(),
+    };
+    let (provider, provider_detail) = match live.map(|l| &l.provider) {
+        Some(ProviderCheck::Points) => ("points", None),
+        Some(ProviderCheck::Mismatch(d)) => ("mismatch", Some(d.clone())),
+        Some(ProviderCheck::Missing) => ("missing", None),
+        _ => ("unknown", None),
+    };
+    let tunnel_port = local.port().unwrap_or_else(|| settings.port_for(&h.alias));
+    json!({
+        "health": m.health(settings, &h.alias).as_str(),
+        "service": service,
+        "tunnel_port": tunnel_port,
+        "listeners": listeners,
+        "reach": reach_json(live.map(|l| &l.reach), ssh_error.as_ref()),
+        "remote": match live {
+            Some(l) => json!({
+                "installed": l.installed,
+                "running": l.running,
+                "version": l.version,
+                "provider": provider,
+                "provider_detail": provider_detail,
+            }),
+            None => Value::Null,
+        },
+        "ssh_error": ssh_error,
+        "checked_at": m.remote.checked_at,
+        "checking": m.remote.checking,
+        "warnings": m.warnings(settings, &h.alias),
     })
 }
 
@@ -294,7 +500,11 @@ mod tests {
             },
         ];
         let roles = Roles::load(Path::new("/nonexistent-roles"));
-        let v: Value = serde_json::from_str(&render(&[h], &roles)).unwrap();
+        let settings = ProxySettings::default();
+        let magpie = MagpieSettings::default();
+        let gateways = LocalGateways::default();
+        let v: Value =
+            serde_json::from_str(&render(&[h], &roles, &settings, &magpie, &gateways)).unwrap();
         assert_eq!(v["schema_version"], 1);
         assert_eq!(v["summary"]["hosts_total"], 1);
         assert_eq!(v["summary"]["hosts_online"], 1);

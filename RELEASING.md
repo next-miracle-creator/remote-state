@@ -6,7 +6,7 @@ the tooling; these are the manual steps.
 ## One-time repository setup
 
 1. Create the GitHub repository and push `main`.
-2. In `Cargo.toml`, uncomment and set `repository = "https://github.com/OWNER/remote-state"`.
+2. Keep `repository = "https://github.com/next-miracle-creator/remote-state"` in `Cargo.toml`.
 3. Optionally add CI/release badges to `README.md` (the workflow names are
    `CI` and `Release`).
 4. Enable **Private vulnerability reporting** under Settings → Code security.
@@ -21,7 +21,7 @@ site-specific patterns locally, never to the repository.
 git ls-files | xargs grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}'      # IPs
 git ls-files | xargs grep -nE '/home/[A-Za-z0-9._-]+'           # user homes
 git ls-files | xargs grep -nE '@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'   # emails
-git ls-files | xargs grep -nEi 'password|token|secret|api[_-]?key'
+git ls-files | xargs grep -nEi 'password|token|secret|api[_-]?key|BEGIN [A-Z ]*PRIVATE KEY'
 ```
 
 Confirm that:
@@ -56,6 +56,7 @@ ever contained private data. Rotate anything that was exposed.
 
 - Source: `cargo install --path .` or `cargo install --git <url>`.
 - Release archive: unpack and copy the binary to `~/.local/bin`; create the
-  `gpu-state`, `data-state` and `free-state` symlinks if wanted.
+  `gpu-state`, `data-state`, `free-state`, `net-state` and `agent-state`
+  symlinks if wanted.
 - Homebrew/cargo-binstall can be added later once the repository URL and asset
   naming are stable.

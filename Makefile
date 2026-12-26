@@ -22,5 +22,5 @@ install: build
 	ln -sf remote-state $(PREFIX)/gpu-state
 	ln -sf remote-state $(PREFIX)/data-state
 	ln -sf remote-state $(PREFIX)/free-state
-	ln -sf remote-state $(PREFIX)/reserve-state
-	ln -sf remote-state $(PREFIX)/when-state
+	ln -sf remote-state $(PREFIX)/net-state
+	ln -sf remote-state $(PREFIX)/agent-state
